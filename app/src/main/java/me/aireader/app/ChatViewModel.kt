@@ -184,7 +184,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 ChatTarget.Normal -> show(newSession(ChatKind.NORMAL_CHAT), ChatWorkspace.NORMAL, false)
                 is ChatTarget.Article -> {
                     val found = findMatching(ChatKind.ARTICLE_CONTEXT, target.workId,
-                        target.article, null, null)
+                        target.article, null, null, null)
                     show(found ?: newSession(ChatKind.ARTICLE_CONTEXT,
                         target.workId, target.article, null, null, null,
                         explicitHeading(target.article)), ChatWorkspace.CONTEXT, false)
