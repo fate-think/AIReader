@@ -117,6 +117,17 @@ fun MarkdownResult(content: String, listState: LazyListState, streaming: Boolean
 }
 
 @Composable
+fun MarkdownMessage(content: String, modifier: Modifier = Modifier) {
+    val blocks = remember(content) {
+        try { MarkdownDocument.blocks(content) } catch (_: Exception) { null }
+    }
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (blocks == null) Text(content, style = MaterialTheme.typography.bodyMedium)
+        else blocks.forEach { MarkdownBlock(it) }
+    }
+}
+
+@Composable
 private fun MarkdownBlock(node: Node) {
     when (node) {
         is Heading -> InlineMarkdown(node, when (node.level) {

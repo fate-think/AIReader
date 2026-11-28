@@ -76,6 +76,9 @@ data class FinalRequestPreview(
     val userMessage: String
 )
 
+data class ReadingFollowupOrigin(val sourceId: String, val workItemId: String,
+    val prompt: String, val articleSent: String)
+
 private data class HtmlCacheEntry(
     val markdown: String,
     val fontSizePx: Int,
@@ -107,6 +110,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     val apiNotices = apiNoticeChannel.receiveAsFlow()
     private var selectedApiKey: String? = null
     private var readingJob: Job? = null
+    private var readingWorkItemId: String = java.util.UUID.randomUUID().toString()
+    private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
     private var testJob: Job? = null
     @Volatile private var testCall: Call? = null
@@ -231,7 +236,32 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         catch (_: Exception) { _state.value = _state.value.copy(storageError = "无法保存阅读模式选择。") }
     }
     fun setArticle(value: String) { _state.value = _state.value.copy(article = value) }
-    fun clearArticle() = setArticle("")
+    fun clearArticle() {
+        if (_state.value.article.isNotEmpty()) readingWorkItemId = java.util.UUID.randomUUID().toString()
+        setArticle("")
+    }
+    fun articleWorkItemId(): String = readingWorkItemId
+    fun followupSource(): ReadingFollowupOrigin? = followupOrigin?.takeIf {
+        _state.value.result.isNotBlank() && _state.value.markdownSource in
+            setOf(MarkdownSource.AI, MarkdownSource.EDITED_AI)
+    }
+
+    fun chatRequestSnapshot(): Pair<ApiConfig, String> {
+        if (readingJob?.isActive == true) throw ApiException("请先结束当前阅读生成。")
+        val snapshot = _state.value
+        if (!snapshot.globalApiSettingsReady) throw ApiException("全局 API 参数尚未载入。")
+        val key = selectedApiKey?.takeIf { it.isNotBlank() }
+            ?: throw ApiException("请先为当前 API 配置填写 API Key。")
+        val config = snapshot.globalApiSettings.applyTo(configFrom(snapshot.settings))
+        client.validate(config, key)
+        return config to key
+    }
+
+    fun setReasoningEffortQuick(effort: ReasoningEffort) {
+        val current = _state.value.globalApiSettings
+        if (!_state.value.globalApiSettingsReady || current.reasoning.reasoningEffort == effort) return
+        saveGlobalApiSettings(current.copy(reasoning = current.reasoning.copy(reasoningEffort = effort))) { }
+    }
     fun processedArticle(): String = ArticlePreprocessor.process(_state.value.article, _state.value.preprocessOptions)
 
     fun savePreprocessOptions(options: PreprocessOptions) {
@@ -296,6 +326,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val apiName = snapshot.apiProfiles.firstOrNull { it.id == snapshot.selectedApiProfileId }?.name.orEmpty()
         val historyCapture = HistoryCapture.start(snapshot.article, mode, config.modelId,
             apiName, snapshot.historyOptions, request.userMessage)
+        val origin = ReadingFollowupOrigin(historyCapture.requestId, readingWorkItemId,
+            request.prompt, request.processedArticle)
+        followupOrigin = null
         val generation = requestGeneration.next()
         accumulated = StringBuilder()
         accumulatedThinking = StringBuilder()
@@ -339,6 +372,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                             val finishedReport = accumulated.toString()
                             _state.value = _state.value.withGeneratedMarkdown(
                                 finishedReport, ReadingStatus.Completed)
+                            followupOrigin = origin
                             historyCapture.onEvent(event, finishedReport)?.let { record ->
                                 viewModelScope.launch(Dispatchers.IO) {
                                     try { historyRepository.insertOnce(record) }
@@ -401,6 +435,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         accumulated = StringBuilder()
         accumulatedThinking = StringBuilder()
         cachedHtml = null
+        followupOrigin = null
         _state.value = _state.value.withClearedMarkdown()
     }
 

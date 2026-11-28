@@ -6,8 +6,8 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class SettingsNavigationTest {
-    @Test fun languageFollowsAppearanceOnSettingsHome() {
-        assertEquals(listOf("大模型 API 配置", "夜间模式", "语言", "阅读历史与数据管理", "关于"),
+    @Test fun fontAndLanguageFollowAppearanceOnSettingsHome() {
+        assertEquals(listOf("大模型 API 配置", "夜间模式", "字体设置", "语言", "阅读历史与对话记录", "关于"),
             settingsHomeDestinations.map { it.title })
         assertFalse(settingsHomeDestinations.contains(SettingsDestination.HISTORY_LIST))
         assertFalse(settingsHomeDestinations.any { it.title.contains("网络稳定性") })

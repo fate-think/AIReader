@@ -41,8 +41,9 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
     val entries = settingsHomeDestinations.map { destination -> when (destination) {
         SettingsDestination.API_LIST -> Triple(destination, "模型、思考深度、超时与重试", R.drawable.ic_smart_toy)
         SettingsDestination.APPEARANCE -> Triple(destination, "跟随系统、浅色、深色", R.drawable.ic_dark_mode)
+        SettingsDestination.FONTS -> Triple(destination, "导入、预览与管理应用字体", R.drawable.ic_font)
         SettingsDestination.LANGUAGE -> Triple(destination, "简体中文、繁體中文、English", null)
-        SettingsDestination.HISTORY_DATA -> Triple(destination, "自动保存、原文存储、历史清理", R.drawable.ic_history)
+        SettingsDestination.HISTORY_DATA -> Triple(destination, "自动保存、原文存储、记录管理", R.drawable.ic_history)
         SettingsDestination.ABOUT -> Triple(destination, "版本信息、应用说明", null)
         else -> error("不是设置首页菜单")
     } }
@@ -196,8 +197,10 @@ fun LanguageSettingsScreen(state: ReaderState, model: ReaderViewModel, modifier:
 fun HistoryDataSettingsScreen(state: ReaderState, model: ReaderViewModel,
                               historyModel: ReadingHistoryViewModel,
                               historyState: ReadingHistoryState,
+                              chatModel: ChatViewModel, chatState: ChatUiState,
                               onOpenHistory: () -> Unit, modifier: Modifier = Modifier) {
     var confirmClearHistory by remember { mutableStateOf(false) }
+    var confirmClearChat by remember { mutableStateOf(false) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         UiText("本地阅读历史", style = MaterialTheme.typography.titleLarge)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -223,11 +226,28 @@ fun HistoryDataSettingsScreen(state: ReaderState, model: ReaderViewModel,
         }
         historyState.message?.let { UiText(it, color = MaterialTheme.colorScheme.error) }
         state.settingsMessage?.let { UiText(it) }
+        HorizontalDivider()
+        UiText("AI 对话记录", style = MaterialTheme.typography.titleLarge)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            UiText("自动保存AI对话记录", modifier = Modifier.weight(1f))
+            Switch(checked = chatState.autoSave, onCheckedChange = { chatModel.setAutoSave(it) })
+        }
+        UiText("包含普通 AI 聊天和上下文对话。", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { confirmClearChat = true },
+            enabled = !chatState.generating, modifier = Modifier.fillMaxWidth()) {
+            UiText("清空全部AI对话记录")
+        }
+        chatState.message?.let { UiText(it, color = MaterialTheme.colorScheme.error) }
     }
     if (confirmClearHistory) ConfirmModeActionDialog("确定清空全部阅读历史？",
         "全部已保存的报告和文章原文将从本机删除，无法恢复。提示词、API 配置及密钥不会改变。",
         onConfirm = { historyModel.clearAll(); confirmClearHistory = false },
         onDismiss = { confirmClearHistory = false })
+    if (confirmClearChat) ConfirmModeActionDialog("确定清空全部AI对话记录？",
+        "全部已保存和未保存的 AI 对话、回答版本及分支都会删除，无法恢复。阅读历史和当前文章、报告不受影响。",
+        onConfirm = { chatModel.clearAll(); confirmClearChat = false },
+        onDismiss = { confirmClearChat = false })
 }
 
 @Suppress("DEPRECATION")

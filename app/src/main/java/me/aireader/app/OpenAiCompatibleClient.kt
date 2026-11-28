@@ -38,6 +38,10 @@ data class ApiConfig(
     val reasoning: ReasoningSettings = ReasoningSettings()
 )
 
+data class ApiChatMessage(val role: String, val content: String) {
+    init { require(role == "user" || role == "assistant") }
+}
+
 sealed interface ReadingEvent {
     data object Connected : ReadingEvent
     data class Thinking(val value: String) : ReadingEvent
@@ -149,12 +153,19 @@ class OpenAiCompatibleClient(
     }
 
     fun buildRequest(config: ApiConfig, apiKey: String, userMessage: String,
-                     stream: Boolean = config.streaming): Request {
+                     stream: Boolean = config.streaming): Request =
+        buildMessagesRequest(config, apiKey, listOf(ApiChatMessage("user", userMessage)), stream)
+
+    fun buildMessagesRequest(config: ApiConfig, apiKey: String, messages: List<ApiChatMessage>,
+                             stream: Boolean = config.streaming): Request {
+        require(messages.isNotEmpty() && messages.last().role == "user")
         val url = validate(config, apiKey)
         val normalizedKey = ApiKeyNormalizer.normalize(apiKey)
         val body = JSONObject()
             .put("model", config.modelId)
-            .put("messages", org.json.JSONArray().put(JSONObject().put("role", "user").put("content", userMessage)))
+            .put("messages", org.json.JSONArray().apply { messages.forEach { message ->
+                put(JSONObject().put("role", message.role).put("content", message.content))
+            } })
             .put("stream", stream)
         if (config.sendMaxTokens) body.put("max_tokens", config.maxOutputTokens)
         if (config.sendTemperature) body.put("temperature", config.temperature)
@@ -171,8 +182,12 @@ class OpenAiCompatibleClient(
 
     // Deliver prior text/status events across flowOn before surfacing the terminal error.
     fun complete(config: ApiConfig, apiKey: String, userMessage: String,
-                 onCallCreated: (Call) -> Unit = {}): Flow<ReadingEvent> = flow<Result<ReadingEvent>> {
-        val request = buildRequest(config, apiKey, userMessage)
+                 onCallCreated: (Call) -> Unit = {}): Flow<ReadingEvent> =
+        completeMessages(config, apiKey, listOf(ApiChatMessage("user", userMessage)), onCallCreated)
+
+    fun completeMessages(config: ApiConfig, apiKey: String, messages: List<ApiChatMessage>,
+                         onCallCreated: (Call) -> Unit = {}): Flow<ReadingEvent> = flow<Result<ReadingEvent>> {
+        val request = buildMessagesRequest(config, apiKey, messages)
         val settings = config.network
         val maxRetries = if (settings.autoRetry) settings.maxRetries else 0
         var retries = 0

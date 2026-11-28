@@ -63,6 +63,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             val model: ReaderViewModel = viewModel()
             val state by model.state.collectAsStateWithLifecycle()
+            val fontRepository = remember { FontRepository(applicationContext) }
+            val fontSnapshot by fontRepository.snapshots.collectAsStateWithLifecycle(initialValue = FontSnapshot())
+            val activeFont = fontSnapshot.fonts.firstOrNull { it.id == fontSnapshot.activeId }
+            val resolvedFont by produceState<Pair<String?, android.graphics.Typeface?>>(null to null,
+                activeFont?.id) {
+                value = null to null
+                val face = activeFont?.let { withContext(Dispatchers.IO) { fontRepository.load(it) } }
+                value = activeFont?.id to face
+                if (activeFont != null && face == null) fontRepository.activate(null)
+            }
+            val activeTypeface = resolvedFont.second.takeIf { resolvedFont.first == activeFont?.id }
+            val appTypography = remember(activeTypeface) { typographyForFont(activeTypeface) }
             val systemConfiguration = LocalConfiguration.current
             val activeLanguage = state.languageMode ?: LanguageMode.systemFallback(
                 systemConfiguration.locales[0])
@@ -86,8 +98,10 @@ class MainActivity : ComponentActivity() {
             }
             CompositionLocalProvider(LocalContext provides localizedContext,
                 LocalConfiguration provides localizedContext.resources.configuration) {
-                MaterialTheme(colorScheme = if (useDark) darkColorScheme() else lightColorScheme()) {
-                    App(state, model, useDark)
+                MaterialTheme(colorScheme = if (useDark) darkColorScheme() else lightColorScheme(),
+                    typography = appTypography) {
+                    App(state, model, useDark, fontRepository, fontSnapshot,
+                        activeFont?.takeIf { activeTypeface != null })
                 }
             }
         }
@@ -97,7 +111,8 @@ class MainActivity : ComponentActivity() {
 private class PromptNotice(val text: String)
 
 @Composable
-private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
+private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
+                fontRepository: FontRepository, fontSnapshot: FontSnapshot, activeFont: ImportedFont?) {
     val snackbarHostState = remember { SnackbarHostState() }
     val promptActionScope = rememberCoroutineScope()
     val uiContext = LocalContext.current
@@ -110,6 +125,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
     }
     val historyModel: ReadingHistoryViewModel = viewModel()
     val historyState by historyModel.state.collectAsStateWithLifecycle()
+    val chatModel: ChatViewModel = viewModel()
+    val chatState by chatModel.state.collectAsStateWithLifecycle()
     var page by rememberSaveable { mutableStateOf(BottomTab.READING.index) }
     var settingsDestination by rememberSaveable { mutableStateOf(SettingsDestination.HOME) }
     var apiEditorId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -205,7 +222,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
         val html = historyPreviewHtml
         if (html == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
-        } else HtmlPreview(html, state.htmlFontSizePx,
+        } else HtmlPreview(html, state.htmlFontSizePx, fontRepository, activeFont,
             onFontSizeChange = model::setHtmlFontSize,
             onClose = { historyPreviewMarkdown = null; historyPreviewHtml = null })
         return
@@ -225,10 +242,14 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
         if (html == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else {
-            HtmlPreview(html, state.htmlFontSizePx, onFontSizeChange = { size ->
+            HtmlPreview(html, state.htmlFontSizePx, fontRepository, activeFont, onFontSizeChange = { size ->
                 model.setHtmlFontSize(size)
             }, onClose = { previewOpen = false; htmlPreview = null })
         }
+        return
+    }
+    if (chatState.workspace != null) {
+        ChatScreen(chatState, chatModel, model, state)
         return
     }
     Scaffold(
@@ -308,9 +329,10 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
                         else CircularProgressIndicator()
                     }
                 SettingsDestination.APPEARANCE -> AppearanceSettingsScreen(state, model, modifier)
+                SettingsDestination.FONTS -> FontSettingsScreen(fontRepository, fontSnapshot, modifier)
                 SettingsDestination.LANGUAGE -> LanguageSettingsScreen(state, model, modifier)
                 SettingsDestination.HISTORY_DATA -> HistoryDataSettingsScreen(state, model,
-                    historyModel, historyState,
+                    historyModel, historyState, chatModel, chatState,
                     onOpenHistory = { settingsDestination = SettingsDestination.HISTORY_LIST },
                     modifier = modifier)
                 SettingsDestination.HISTORY_LIST -> ReadingHistoryListScreen(historyState, historyModel,
@@ -363,7 +385,12 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
                 },
                 modifier = modifier)
             page == BottomTab.READING.index -> ReaderPage(state, model, previewTheme,
-                onHtmlPreview = { htmlPreview = it; previewOpen = true }, modifier = modifier)
+                onHtmlPreview = { htmlPreview = it; previewOpen = true },
+                onArticleChat = { chatModel.openArticle(model.articleWorkItemId(), state.article) },
+                onNewChat = chatModel::openNormal,
+                onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
+                onContextHistory = chatModel::openContextHistory,
+                modifier = modifier)
             page == BottomTab.PROMPTS.index -> ModesPage(state, category = promptCategory,
                 onCategoryChange = { promptCategory = it },
                 customScroll = customPromptScroll, builtInScroll = builtInPromptScroll,
@@ -394,7 +421,10 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean) {
 @Composable
 private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        previewTheme: HtmlDocumentTheme,
-                       onHtmlPreview: (String) -> Unit, modifier: Modifier) {
+                       onHtmlPreview: (String) -> Unit,
+                       onArticleChat: () -> Unit, onNewChat: () -> Unit,
+                       onFollowup: () -> Unit, onContextHistory: () -> Unit,
+                       modifier: Modifier) {
     var expanded by remember { mutableStateOf(false) }
     var apiExpanded by remember { mutableStateOf(false) }
     var showPreprocessSettings by remember { mutableStateOf(false) }
@@ -502,6 +532,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                     onClick = { model.selectMode(mode.id); expanded = false }) }
             }
         }
+        ReasoningQuickControl(state, model, enabled = !active)
         }
         ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -513,6 +544,13 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             placeholder = { UiText("在这里粘贴文章") },
             maxLines = 10,
             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onArticleChat, enabled = state.article.isNotBlank(),
+                modifier = Modifier.weight(1f)) { UiText("基于本文对话", textAlign = TextAlign.Center) }
+            OutlinedButton(onClick = onNewChat, modifier = Modifier.weight(1f)) {
+                UiText("全新对话", textAlign = TextAlign.Center)
+            }
+        }
         Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
             TextButton(onClick = model::clearArticle, enabled = state.article.isNotEmpty()) { UiText("清空文章") }
         }
@@ -619,6 +657,15 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 MarkdownResult(state.result, resultScroll, streaming = active)
             }
         }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onFollowup,
+                enabled = !active && state.result.isNotBlank() && model.followupSource() != null,
+                modifier = Modifier.weight(1f)) { UiText("继续追问", textAlign = TextAlign.Center) }
+            OutlinedButton(onClick = onNewChat,
+                modifier = Modifier.weight(1f)) { UiText("全新对话", textAlign = TextAlign.Center) }
+        }
+        OutlinedButton(onClick = onContextHistory,
+            modifier = Modifier.fillMaxWidth()) { UiText("追问记录") }
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { clipboard.setText(AnnotatedString(state.result)) },
