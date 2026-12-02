@@ -29,9 +29,11 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val listState = rememberLazyListState()
     var menuOpen by remember { mutableStateOf(false) }
+    var switchingApiProfile by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<ChatSummary?>(null) }
     var deleting by remember { mutableStateOf<ChatSummary?>(null) }
     val current = state.current
@@ -41,6 +43,14 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
     val rows = remember(current) { current?.let(ChatBranch::visible).orEmpty() }
     val currentSummary = current?.session?.let {
         ChatSummary(it.id, it.kind, it.title, it.lastActivityAt, it.pinned)
+    }
+    fun copyUserMessage(text: String) {
+        clipboard.setText(AnnotatedString(text))
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(context.getString(R.string.chat_user_message_copied),
+                duration = SnackbarDuration.Short)
+        }
     }
     LaunchedEffect(state.drawerOpen) { if (state.drawerOpen) drawer.open() else drawer.close() }
     LaunchedEffect(drawer) {
@@ -107,6 +117,7 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
             }
         }) {
         Scaffold(modifier = Modifier.imePadding(),
+            snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = { Surface(shadowElevation = 2.dp) {
                 Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -138,11 +149,30 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                 Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(readerState.settings.modelId.ifBlank { "未配置模型" },
-                            modifier = Modifier.weight(1f), maxLines = 1,
-                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                        val selectedProfile = readerState.apiProfiles.firstOrNull {
+                            it.id == readerState.selectedApiProfileId
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(selectedProfile?.name ?: "未载入 API 配置", maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelMedium)
+                            Text(readerState.settings.modelId.ifBlank { "未配置模型" }, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall)
+                        }
                         ReasoningQuickControl(readerState, reader, enabled = !state.generating && !readingActive)
                     }
+                    ChatApiProfileSwitcher(readerState,
+                        enabled = !state.generating && !readingActive && !switchingApiProfile,
+                        onSelect = { id ->
+                            switchingApiProfile = true
+                            reader.selectApiProfile(id, onComplete = { success ->
+                                switchingApiProfile = false
+                                if (!success) scope.launch {
+                                    snackbarHostState.showSnackbar(context.uiString("无法切换 API 配置。"))
+                                }
+                            })
+                        })
                     if (readingActive) UiText("请先结束当前阅读生成，再发送聊天问题。",
                         style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(value = state.draft, onValueChange = model::setDraft,
@@ -151,7 +181,8 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                         modifier = Modifier.fillMaxWidth())
                     Button(onClick = { if (state.generating) model.stop() else model.send(reader) },
                         enabled = state.generating || current != null && state.draft.isNotBlank() &&
-                            readerState.globalApiSettingsReady && !readingActive && state.autoSaveReady,
+                            readerState.globalApiSettingsReady && !readingActive &&
+                            !switchingApiProfile && state.autoSaveReady,
                         modifier = Modifier.fillMaxWidth()) {
                         UiText(if (state.generating) "停止生成" else "发送")
                     }
@@ -178,7 +209,13 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         ElevatedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(12.dp)) {
-                                UiText("你", style = MaterialTheme.typography.labelMedium)
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween) {
+                                    UiText("你", style = MaterialTheme.typography.labelMedium)
+                                    TextButton(onClick = { copyUserMessage(question.text) }) {
+                                        UiText("复制")
+                                    }
+                                }
                                 Text(question.text, style = MaterialTheme.typography.bodyMedium)
                             }
                         }
@@ -235,7 +272,18 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                 }
                 if (state.generating && !state.regenerating) item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        ElevatedCard { UiText(state.generationQuestion.orEmpty(), Modifier.padding(12.dp)) }
+                        ElevatedCard {
+                            Column(Modifier.padding(12.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween) {
+                                    UiText("你", style = MaterialTheme.typography.labelMedium)
+                                    TextButton(onClick = {
+                                        copyUserMessage(state.generationQuestion.orEmpty())
+                                    }) { UiText("复制") }
+                                }
+                                Text(state.generationQuestion.orEmpty(), style = MaterialTheme.typography.bodyMedium)
+                            }
+                        }
                         OutlinedCard { Column(Modifier.padding(12.dp)) { ChatGeneration(state) } }
                     }
                 }
@@ -284,12 +332,46 @@ private fun ChatGeneration(state: ChatUiState) {
 }
 
 @Composable
-fun ReasoningQuickControl(state: ReaderState, model: ReaderViewModel, enabled: Boolean) {
+private fun ChatApiProfileSwitcher(state: ReaderState, enabled: Boolean,
+                                   onSelect: (String) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    LaunchedEffect(enabled) { if (!enabled) expanded = false }
+    Box {
+        TextButton(onClick = { expanded = true },
+            enabled = enabled && state.apiProfiles.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                UiText("切换 API 配置")
+                ExpandCollapseArrow(expanded)
+            }
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            state.apiProfiles.forEach { profile ->
+                DropdownMenuItem(
+                    text = { Text("${profile.name} · ${profile.config.modelId.ifBlank { context.uiString("未配置模型") }}") },
+                    enabled = enabled,
+                    onClick = {
+                        expanded = false
+                        onSelect(profile.id)
+                    })
+            }
+        }
+    }
+}
+
+@Composable
+fun ReasoningQuickControl(state: ReaderState, model: ReaderViewModel, enabled: Boolean,
+                          showChevron: Boolean = false) {
     var open by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { open = true }, enabled = enabled && state.globalApiSettingsReady) {
-            UiText("思考：${state.globalApiSettings.reasoning.reasoningEffort.displayName} ▾",
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
+                UiText("思考：${state.globalApiSettings.reasoning.reasoningEffort.displayName}${if (showChevron) "" else " ▾"}",
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (showChevron) ExpandCollapseArrow(open)
+            }
         }
         DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
             ReasoningEffort.entries.forEach { effort ->

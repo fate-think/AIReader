@@ -625,14 +625,20 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         return client.listModels(config, key)
     }
 
-    fun selectApiProfile(id: String, notifySuccess: Boolean = false) = viewModelScope.launch {
+    fun selectApiProfile(id: String, notifySuccess: Boolean = false,
+                         onComplete: (Boolean) -> Unit = {}) = viewModelScope.launch {
         try {
             apiProfilesRepository.select(id)
+            applyApiCatalog(apiProfilesRepository.catalogs.first())
             _state.value = _state.value.copy(settingsMessage = null)
             if (notifySuccess) apiNoticeChannel.send("已切换 API 配置")
+            onComplete(true)
         }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { _state.value = _state.value.copy(settingsMessage = "无法切换 API 配置。") }
+        catch (_: Exception) {
+            _state.value = _state.value.copy(settingsMessage = "无法切换 API 配置。")
+            onComplete(false)
+        }
     }
 
     fun copyApiProfile(id: String, name: String) = viewModelScope.launch {

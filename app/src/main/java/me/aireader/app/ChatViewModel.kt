@@ -276,8 +276,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun send(reader: ReaderViewModel) {
         val conversation = _state.value.current ?: return
-        val text = _state.value.draft.trim()
-        if (text.isEmpty() || _state.value.generating) return
+        val text = _state.value.draft
+        if (text.isBlank() || _state.value.generating) return
         if (!_state.value.autoSaveReady) { report("正在读取对话保存设置，请稍后重试。"); return }
         val prior = ChatBranch.visible(conversation)
         val parent = prior.lastOrNull()?.second?.id

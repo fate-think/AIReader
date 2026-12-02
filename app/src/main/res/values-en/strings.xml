@@ -363,4 +363,5 @@
     <string name="ui_345">Saved</string>
     <string name="ui_346">Deleted</string>
     <string name="ui_347">Defaults restored</string>
+    <string name="chat_user_message_copied">Message copied</string>
 </resources>

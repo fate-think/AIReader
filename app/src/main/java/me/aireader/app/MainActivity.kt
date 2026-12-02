@@ -329,7 +329,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                         else CircularProgressIndicator()
                     }
                 SettingsDestination.APPEARANCE -> AppearanceSettingsScreen(state, model, modifier)
-                SettingsDestination.FONTS -> FontSettingsScreen(fontRepository, fontSnapshot, modifier)
+                SettingsDestination.FONTS -> FontSettingsScreen(fontRepository, fontSnapshot,
+                    Modifier.fillMaxSize().padding(padding))
                 SettingsDestination.LANGUAGE -> LanguageSettingsScreen(state, model, modifier)
                 SettingsDestination.HISTORY_DATA -> HistoryDataSettingsScreen(state, model,
                     historyModel, historyState, chatModel, chatState,
@@ -532,7 +533,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                     onClick = { model.selectMode(mode.id); expanded = false }) }
             }
         }
-        ReasoningQuickControl(state, model, enabled = !active)
+        ReasoningQuickControl(state, model, enabled = !active, showChevron = true)
         }
         ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
