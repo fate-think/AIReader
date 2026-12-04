@@ -37,7 +37,10 @@ private fun ApiSettings.withoutKeyStatus(): ApiSettings =
     copy(hasApiKey = false, keyNeedsReentry = false)
 
 @Composable
-fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier = Modifier) {
+fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier = Modifier,
+                       quickReadPreference: QuickReadPreference? = null, quickReadAllowed: Boolean = false,
+                       onQuickReadToggle: (Boolean) -> Unit = {},
+                       onOpenNotificationSettings: () -> Unit = {}) {
     val entries = settingsHomeDestinations.map { destination -> when (destination) {
         SettingsDestination.API_LIST -> Triple(destination, "模型、思考深度、超时与重试", R.drawable.ic_smart_toy)
         SettingsDestination.APPEARANCE -> Triple(destination, "跟随系统、浅色、深色", R.drawable.ic_dark_mode)
@@ -49,6 +52,29 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
     } }
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(16.dp)) {
+        item {
+            ElevatedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            UiText("快捷阅读通知", style = MaterialTheme.typography.titleMedium)
+                            UiText("在通知栏显示剪贴板阅读快捷入口",
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Switch(checked = quickReadPreference?.enabled == true,
+                            enabled = quickReadPreference != null,
+                            onCheckedChange = onQuickReadToggle)
+                    }
+                    if (quickReadPreference?.enabled == true) {
+                        UiText(if (quickReadAllowed) "通知可用" else "系统通知权限或渠道已关闭",
+                            style = MaterialTheme.typography.bodySmall)
+                        if (!quickReadAllowed) TextButton(onClick = onOpenNotificationSettings) {
+                            UiText("打开系统通知设置")
+                        }
+                    }
+                }
+            }
+        }
         items(entries) { (destination, description, icon) ->
             ElevatedCard(modifier = Modifier.fillMaxWidth().clickable { onOpen(destination) }) {
                 ListItem(headlineContent = { UiText(destination.title) },
@@ -293,7 +319,9 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 @Composable
 fun ApiSettingsEditor(state: ReaderState, model: ReaderViewModel, isNew: Boolean,
                       onBack: () -> Unit, onSaved: () -> Unit,
-                      snackbarHostState: SnackbarHostState, modifier: Modifier) {
+                      snackbarHostState: SnackbarHostState, modifier: Modifier,
+                      externalExitRequest: Long? = null,
+                      onExternalExitCancelled: () -> Unit = {}) {
     val selectedProfile = if (isNew) null else state.apiProfiles.firstOrNull { it.id == state.selectedApiProfileId }
     val uiContext = LocalContext.current
     val initial = if (isNew) ApiSettings() else state.settings
@@ -333,6 +361,9 @@ fun ApiSettingsEditor(state: ReaderState, model: ReaderViewModel, isNew: Boolean
     }
     val changed = savedSnapshot.hasUnsavedChanges(profileName, draft, newApiKey, deleteApiKey)
     val requestBack = { if (!saving) { if (changed) confirmDiscard = true else onBack() } }
+    LaunchedEffect(externalExitRequest, saving) {
+        if (externalExitRequest != null && !saving) requestBack()
+    }
     BackHandler(onBack = requestBack)
     var testNotice by remember(editorId) { mutableStateOf<ApiTestNotice?>(null) }
     var testNoticeId by remember(editorId) { mutableIntStateOf(0) }
@@ -475,5 +506,8 @@ fun ApiSettingsEditor(state: ReaderState, model: ReaderViewModel, isNew: Boolean
     if (confirmDiscard) ConfirmModeActionDialog("放弃未保存的 API 修改？",
         "当前编辑内容尚未保存。",
         onConfirm = { confirmDiscard = false; onBack() },
-        onDismiss = { confirmDiscard = false })
+        onDismiss = {
+            confirmDiscard = false
+            if (externalExitRequest != null) onExternalExitCancelled()
+        })
 }

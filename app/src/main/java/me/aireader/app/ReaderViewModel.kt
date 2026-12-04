@@ -22,7 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 
-private val Context.dataStore by preferencesDataStore("reader_settings")
+internal val Context.dataStore by preferencesDataStore("reader_settings")
 
 enum class ReadingStatus { Idle, Loading, WaitingResponse, Thinking, WaitingForRetry, Retrying, Streaming, Completed,
     Cancelled, Interrupted, RetryExhausted, Error }
@@ -153,6 +153,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             val themeMode = themeSettings.mode.first()
             val languageMode = languageSettings.language.first()
             val historyOptions = historySettings.options.first()
+            promptRepository.warmDefaults()
             promptRepository.migrateIfNeeded()
             _state.value = _state.value.copy(preprocessOptions = options,
                 globalApiSettings = globalApiSettings, globalApiSettingsReady = true,
@@ -160,7 +161,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 historyOptions = historyOptions)
             promptRepository.catalogs.collect { catalog ->
                 _state.value = _state.value.copy(
-                    modes = catalog.modes, selectedModeId = catalog.selectedModeId, loaded = true
+                    modes = catalog.modes, selectedModeId = catalog.selectedModeId, loaded = true,
+                    storageError = promptRepository.assetWarnings().takeIf { it.isNotEmpty() }?.let {
+                        "提示词资源或当前选择异常：${it.joinToString()}。原有数据未被覆盖。"
+                    }
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -437,6 +441,24 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         cachedHtml = null
         followupOrigin = null
         _state.value = _state.value.withClearedMarkdown()
+    }
+
+    /** Replaces only the unsaved reading workspace after clipboard text has been validated. */
+    fun importClipboardArticle(text: String) {
+        require(text.isNotBlank())
+        requestGeneration.invalidate()
+        readingCall?.cancel()
+        readingJob?.cancel()
+        readingCall = null
+        readingJob = null
+        accumulated = StringBuilder()
+        accumulatedThinking = StringBuilder()
+        cachedHtml = null
+        pendingExport = null
+        pendingHtmlExport = null
+        followupOrigin = null
+        readingWorkItemId = java.util.UUID.randomUUID().toString()
+        _state.value = _state.value.withClearedMarkdown().copy(article = text)
     }
 
     fun prepareMarkdownExport(): Boolean {

@@ -1,8 +1,12 @@
 package me.aireader.app
 
 import android.content.Intent
+import android.content.ClipboardManager
 import android.content.ContextWrapper
+import android.Manifest
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.content.res.Configuration
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -51,13 +55,38 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
+    var foreground by mutableStateOf(false)
+        private set
+    var windowFocused by mutableStateOf(false)
+        private set
+    var pendingQuickRead by mutableStateOf<Long?>(null)
+        private set
+    private var nextQuickReadId = 0L
+
+    private fun acceptQuickReadIntent(incoming: Intent?) {
+        if (incoming?.action == QuickReadNotification.ACTION_IMPORT &&
+            QuickReadNotification.isAuthorizedImport(this, incoming)) {
+            pendingQuickRead = ++nextQuickReadId
+            incoming.action = QuickReadNotification.ACTION_OPEN
+        }
+    }
+
+    fun finishQuickRead(id: Long) {
+        if (pendingQuickRead == id) pendingQuickRead = null
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        nextQuickReadId = savedInstanceState?.getLong("quick_read_sequence") ?: 0L
+        if (savedInstanceState?.getBoolean("quick_read_pending") == true)
+            pendingQuickRead = ++nextQuickReadId
+        acceptQuickReadIntent(intent)
         enableEdgeToEdge(statusBarStyle = SystemBarStyle.auto(
             android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT))
         setContent {
@@ -101,10 +130,30 @@ class MainActivity : ComponentActivity() {
                 MaterialTheme(colorScheme = if (useDark) darkColorScheme() else lightColorScheme(),
                     typography = appTypography) {
                     App(state, model, useDark, fontRepository, fontSnapshot,
+                        this@MainActivity,
                         activeFont?.takeIf { activeTypeface != null })
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == QuickReadNotification.ACTION_OPEN) pendingQuickRead = null
+        else acceptQuickReadIntent(intent)
+    }
+
+    override fun onResume() { super.onResume(); foreground = true }
+    override fun onPause() { foreground = false; super.onPause() }
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        windowFocused = hasFocus
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putLong("quick_read_sequence", nextQuickReadId)
+        outState.putBoolean("quick_read_pending", pendingQuickRead != null)
+        super.onSaveInstanceState(outState)
     }
 }
 
@@ -112,10 +161,52 @@ private class PromptNotice(val text: String)
 
 @Composable
 private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
-                fontRepository: FontRepository, fontSnapshot: FontSnapshot, activeFont: ImportedFont?) {
+                fontRepository: FontRepository, fontSnapshot: FontSnapshot, activity: MainActivity,
+                activeFont: ImportedFont?) {
     val snackbarHostState = remember { SnackbarHostState() }
     val promptActionScope = rememberCoroutineScope()
     val uiContext = LocalContext.current
+    val quickReadSettings = remember { QuickReadSettings(activity.applicationContext) }
+    val quickReadPreference by produceState<QuickReadPreference?>(null, quickReadSettings) {
+        quickReadSettings.preferences.collect { value = it }
+    }
+    var quickReadAllowed by remember { mutableStateOf(false) }
+    var quickGuideBusy by remember { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()) { granted ->
+        quickReadAllowed = granted && QuickReadNotification.postIfAllowed(activity)
+    }
+    fun enableQuickRead() {
+        if (quickGuideBusy) return
+        quickGuideBusy = true
+        promptActionScope.launch {
+            try {
+                quickReadSettings.setEnabled(true)
+                QuickReadNotification.createChannel(activity)
+                quickReadAllowed = QuickReadNotification.allowed(activity)
+                if (quickReadAllowed) QuickReadNotification.postIfAllowed(activity)
+                else if (Build.VERSION.SDK_INT >= 33 &&
+                    activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                    android.content.pm.PackageManager.PERMISSION_GRANTED)
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: Exception) {
+                quickReadAllowed = false
+            } finally { quickGuideBusy = false }
+        }
+    }
+    LaunchedEffect(activity.foreground, quickReadPreference) {
+        if (activity.foreground) {
+            val wasAllowed = quickReadAllowed
+            quickReadAllowed = QuickReadNotification.allowed(activity)
+            if (quickReadPreference?.enabled == true && quickReadAllowed && !wasAllowed)
+                QuickReadNotification.postIfAllowed(activity)
+        }
+    }
+    LaunchedEffect(quickReadPreference?.enabled) {
+        if (quickReadPreference?.enabled == true && activity.foreground) {
+            quickReadAllowed = QuickReadNotification.postIfAllowed(activity)
+        }
+    }
     LaunchedEffect(model, uiContext) {
         model.apiNotices.collect { message ->
             withTimeoutOrNull(2500L) {
@@ -137,6 +228,9 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     var promptCategory by remember { mutableStateOf(PromptCategory.CUSTOM) }
     val customPromptScroll = rememberLazyListState()
     val builtInPromptScroll = rememberLazyListState()
+    val builtInPromptGroupsExpanded = remember {
+        mutableStateMapOf(PromptGroup.COMMON to true)
+    }
     var focusedPromptId by remember { mutableStateOf<String?>(null) }
     var editorInitialName by rememberSaveable { mutableStateOf("") }
     var editorInitialPrompt by rememberSaveable { mutableStateOf("") }
@@ -149,6 +243,86 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     var htmlPreview by remember { mutableStateOf<String?>(null) }
     var historyPreviewMarkdown by remember { mutableStateOf<String?>(null) }
     var historyPreviewHtml by remember { mutableStateOf<String?>(null) }
+    var apiEditorExitRequest by remember { mutableStateOf<Long?>(null) }
+    var apiEditorExitCancelled by remember { mutableStateOf<Long?>(null) }
+    fun showQuickReadNotice(message: String) {
+        promptActionScope.launch { snackbarHostState.showSnackbar(uiContext.uiString(message)) }
+    }
+    LaunchedEffect(activity.pendingQuickRead) {
+        val requestId = activity.pendingQuickRead ?: return@LaunchedEffect
+        model.state.first { it.loaded }
+        snapshotFlow { activity.foreground && activity.windowFocused }.first { it }
+        val text = try {
+            val clipboard = activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            val item = if (clip != null && clip.itemCount > 0) clip.getItemAt(0) else null
+            item?.text?.toString() ?: if (item != null && item.uri == null && item.intent == null)
+                item.coerceToText(activity)?.toString() else null
+        } catch (_: Exception) { null }
+        if (text.isNullOrBlank()) {
+            activity.finishQuickRead(requestId)
+            showQuickReadNotice("剪贴板没有可用的文字，请复制文章后重试。")
+            return@LaunchedEffect
+        }
+        if (chatModel.state.value.generating) {
+            activity.finishQuickRead(requestId)
+            showQuickReadNotice("请先停止聊天生成，再点击剪贴板阅读。")
+            return@LaunchedEffect
+        }
+        if (creating || editingId != null) {
+            activity.finishQuickRead(requestId)
+            showQuickReadNotice("请先完成当前编辑，再点击剪贴板阅读。")
+            return@LaunchedEffect
+        }
+        if (page == BottomTab.SETTINGS.index && settingsDestination == SettingsDestination.API_EDIT) {
+            if (apiCreating || state.selectedApiProfileId == apiEditorId && apiEditorId != null) {
+                apiEditorExitRequest = requestId
+                try {
+                    snapshotFlow {
+                        settingsDestination != SettingsDestination.API_EDIT || apiEditorExitCancelled == requestId
+                    }.first { it }
+                } finally {
+                    if (apiEditorExitRequest == requestId) apiEditorExitRequest = null
+                }
+                if (apiEditorExitCancelled == requestId) {
+                    apiEditorExitCancelled = null
+                    activity.finishQuickRead(requestId)
+                    return@LaunchedEffect
+                }
+            } else settingsDestination = SettingsDestination.API_LIST
+        }
+        if (chatModel.state.value.workspace != null) {
+            val cancelCount = chatModel.state.value.navigationCancelCount
+            chatModel.returnToReader()
+            val result = chatModel.state.first {
+                it.workspace == null || it.navigationCancelCount != cancelCount
+            }
+            if (result.workspace != null) {
+                activity.finishQuickRead(requestId)
+                return@LaunchedEffect
+            }
+        }
+        page = BottomTab.READING.index
+        settingsDestination = SettingsDestination.HOME
+        historyId = null
+        previewOpen = false
+        htmlPreview = null
+        historyPreviewMarkdown = null
+        historyPreviewHtml = null
+        model.importClipboardArticle(text)
+        activity.finishQuickRead(requestId)
+        showQuickReadNotice("已从剪贴板导入文章（${text.length} 字）")
+    }
+    if (quickReadPreference != null && !quickReadPreference!!.guideCompleted && state.loaded &&
+        activity.foreground) AlertDialog(
+        onDismissRequest = {}, title = { UiText("开启快捷阅读通知") },
+        text = { UiText("允许 AIReader 发送通知，即可在通知栏使用「剪贴板阅读」快捷入口。以后在其他 App 复制文章后，下拉通知栏点击按钮，就能自动打开 AIReader 并将文字填入文章内容区域。") },
+        confirmButton = { TextButton(onClick = ::enableQuickRead, enabled = !quickGuideBusy) {
+            UiText("开启通知")
+        } },
+        dismissButton = { TextButton(onClick = { promptActionScope.launch {
+            quickReadSettings.setEnabled(false)
+        } }, enabled = !quickGuideBusy) { UiText("暂不开启") } })
     val previewTheme = if (useDark) HtmlDocumentTheme.DARK else HtmlDocumentTheme.LIGHT
     LaunchedEffect(page, creating, editingId, promptNotice, uiContext) {
         val notice = promptNotice
@@ -222,9 +396,12 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         val html = historyPreviewHtml
         if (html == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator()
-        } else HtmlPreview(html, state.htmlFontSizePx, fontRepository, activeFont,
-            onFontSizeChange = model::setHtmlFontSize,
-            onClose = { historyPreviewMarkdown = null; historyPreviewHtml = null })
+        } else Box(Modifier.fillMaxSize()) {
+            HtmlPreview(html, state.htmlFontSizePx, fontRepository, activeFont,
+                onFontSizeChange = model::setHtmlFontSize,
+                onClose = { historyPreviewMarkdown = null; historyPreviewHtml = null })
+            SnackbarHost(snackbarHostState, Modifier.align(Alignment.BottomCenter))
+        }
         return
     }
     LaunchedEffect(previewTheme, state.htmlFontSizePx, previewOpen, state.loaded) {
@@ -242,14 +419,20 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         if (html == null) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         } else {
-            HtmlPreview(html, state.htmlFontSizePx, fontRepository, activeFont, onFontSizeChange = { size ->
-                model.setHtmlFontSize(size)
-            }, onClose = { previewOpen = false; htmlPreview = null })
+            Box(Modifier.fillMaxSize()) {
+                HtmlPreview(html, state.htmlFontSizePx, fontRepository, activeFont, onFontSizeChange = { size ->
+                    model.setHtmlFontSize(size)
+                }, onClose = { previewOpen = false; htmlPreview = null })
+                SnackbarHost(snackbarHostState, Modifier.align(Alignment.BottomCenter))
+            }
         }
         return
     }
     if (chatState.workspace != null) {
-        ChatScreen(chatState, chatModel, model, state)
+        Box(Modifier.fillMaxSize()) {
+            ChatScreen(chatState, chatModel, model, state)
+            SnackbarHost(snackbarHostState, Modifier.align(Alignment.BottomCenter))
+        }
         return
     }
     Scaffold(
@@ -315,14 +498,27 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 onOpen = { historyId = it }, modifier = nestedModifier)
             page == BottomTab.SETTINGS.index -> when (settingsDestination) {
                 SettingsDestination.HOME -> SettingsHomeScreen(
-                    onOpen = { settingsDestination = it }, modifier = nestedModifier)
+                    onOpen = { settingsDestination = it }, modifier = nestedModifier,
+                    quickReadPreference = quickReadPreference, quickReadAllowed = quickReadAllowed,
+                    onQuickReadToggle = { enabled ->
+                        if (enabled) enableQuickRead() else promptActionScope.launch {
+                            quickReadSettings.setEnabled(false)
+                            QuickReadNotification.cancel(activity)
+                        }
+                    }, onOpenNotificationSettings = {
+                        activity.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                        })
+                    })
                 SettingsDestination.API_LIST -> ApiSettingsList(state, model,
                     onEdit = { id -> apiEditorId = id; settingsDestination = SettingsDestination.API_EDIT },
                     onAdd = { apiCreating = true; apiEditorId = null; settingsDestination = SettingsDestination.API_EDIT },
                     modifier = Modifier.fillMaxSize().padding(padding))
                 SettingsDestination.API_EDIT -> if (editorReady) ApiSettingsEditor(state, model,
                     isNew = apiCreating, onBack = goBackSettings, onSaved = goBackSettings,
-                    snackbarHostState = snackbarHostState, modifier = Modifier.fillMaxSize().padding(padding))
+                    snackbarHostState = snackbarHostState, modifier = Modifier.fillMaxSize().padding(padding),
+                    externalExitRequest = apiEditorExitRequest,
+                    onExternalExitCancelled = { apiEditorExitCancelled = apiEditorExitRequest })
                     else Box(nestedModifier) {
                         if (state.apiProfilesError != null || state.settingsMessage?.startsWith("无法切换") == true)
                             UiText(state.apiProfilesError ?: state.settingsMessage.orEmpty())
@@ -395,6 +591,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
             page == BottomTab.PROMPTS.index -> ModesPage(state, category = promptCategory,
                 onCategoryChange = { promptCategory = it },
                 customScroll = customPromptScroll, builtInScroll = builtInPromptScroll,
+                builtInGroupsExpanded = builtInPromptGroupsExpanded,
                 focusModeId = focusedPromptId, onFocusHandled = { focusedPromptId = null },
                 onEdit = { openPromptEditor(it) }, onAdd = { openPromptEditor(null) },
                 onRestore = { id -> promptActionScope.launch {
@@ -409,7 +606,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     }
     if (state.modes.isNotEmpty() && state.storageError != null) {
         AlertDialog(onDismissRequest = model::clearStorageError,
-            title = { UiText("提示词保存失败") }, text = { UiText(state.storageError.orEmpty()) },
+            title = { UiText("提示词提示") }, text = { UiText(state.storageError.orEmpty()) },
             confirmButton = { TextButton(onClick = model::clearStorageError) { UiText("知道了") } })
     }
     if (confirmDiscardPrompt) AlertDialog(onDismissRequest = { confirmDiscardPrompt = false },
@@ -427,6 +624,8 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
                        modifier: Modifier) {
     var expanded by remember { mutableStateOf(false) }
+    var advancedExpanded by remember { mutableStateOf(false) }
+    val advancedGroupsExpanded = remember { mutableStateMapOf<PromptGroup, Boolean>() }
     var apiExpanded by remember { mutableStateOf(false) }
     var showPreprocessSettings by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<String?>(null) }
@@ -486,7 +685,11 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         }
     }
     var finalPreview by remember { mutableStateOf<FinalRequestPreview?>(null) }
+    val currentMode = state.modes.firstOrNull { it.id == state.selectedModeId }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(20.dp)) {
+        UiText("当前阅读模式：${currentMode?.name ?: "未选择"}",
+            style = MaterialTheme.typography.titleMedium,
+            modifier = Modifier.fillMaxWidth())
         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val currentApi = state.apiProfiles.firstOrNull { it.id == state.selectedApiProfileId }
@@ -515,7 +718,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     androidx.compose.material3.Text(
-                        state.modes.firstOrNull { it.id == state.selectedModeId }?.name
+                        currentMode?.name
                             ?: context.uiString("选择阅读模式"),
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
                     ExpandCollapseArrow(expanded)
@@ -524,13 +727,51 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 UiText("内置阅读模式", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.labelMedium)
-                state.modes.filter { it.builtIn }.forEach { mode -> DropdownMenuItem(text = { androidx.compose.material3.Text(mode.name) },
+                state.modes.filter { it.builtIn && AdvancedPromptRegistry.groupOf(it.id) == PromptGroup.COMMON }
+                    .forEach { mode -> DropdownMenuItem(text = { androidx.compose.material3.Text(mode.name) },
                     onClick = { model.selectMode(mode.id); expanded = false }) }
                 HorizontalDivider()
                 UiText("我的自定义提示词", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.labelMedium)
                 state.modes.filterNot { it.builtIn }.forEach { mode -> DropdownMenuItem(text = { androidx.compose.material3.Text(mode.name) },
                     onClick = { model.selectMode(mode.id); expanded = false }) }
+            }
+        }
+        OutlinedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth()) {
+                Row(Modifier.fillMaxWidth().clickable { advancedExpanded = !advancedExpanded }
+                    .padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    UiText("高级选项 · 分析总结", style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f))
+                    ExpandCollapseArrow(advancedExpanded)
+                }
+                if (advancedExpanded) {
+                    PromptGroup.entries.filter { it != PromptGroup.COMMON }.forEach { group ->
+                        val groupOpen = advancedGroupsExpanded[group] == true
+                        HorizontalDivider()
+                        Row(Modifier.fillMaxWidth().clickable {
+                            advancedGroupsExpanded[group] = !groupOpen
+                        }.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            UiText(group.title, style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f))
+                            ExpandCollapseArrow(groupOpen)
+                        }
+                        if (groupOpen) state.modes.filter {
+                            it.builtIn && AdvancedPromptRegistry.groupOf(it.id) == group
+                        }.forEach { mode ->
+                            Row(Modifier.fillMaxWidth().clickable { model.selectMode(mode.id) }
+                                .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                RadioButton(selected = mode.id == state.selectedModeId,
+                                    onClick = { model.selectMode(mode.id) })
+                                androidx.compose.material3.Text(mode.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
             }
         }
         ReasoningQuickControl(state, model, enabled = !active, showChevron = true)
@@ -853,6 +1094,7 @@ private enum class PromptCategory { CUSTOM, BUILT_IN }
 private fun ModesPage(state: ReaderState,
                       category: PromptCategory, onCategoryChange: (PromptCategory) -> Unit,
                       customScroll: LazyListState, builtInScroll: LazyListState,
+                      builtInGroupsExpanded: MutableMap<PromptGroup, Boolean>,
                       focusModeId: String?, onFocusHandled: () -> Unit,
                       onEdit: (String) -> Unit, onAdd: () -> Unit,
                       onRestore: (String) -> Unit, onDelete: (String) -> Unit,
@@ -861,10 +1103,21 @@ private fun ModesPage(state: ReaderState,
     var pendingDelete by remember { mutableStateOf<ReadingMode?>(null) }
     val modes = state.modes.filter { it.builtIn == (category == PromptCategory.BUILT_IN) }
     val listState = if (category == PromptCategory.CUSTOM) customScroll else builtInScroll
+    val grouped = if (category == PromptCategory.BUILT_IN)
+        modes.groupBy { AdvancedPromptRegistry.groupOf(it.id) } else emptyMap()
     LaunchedEffect(focusModeId, category, modes) {
         if (focusModeId != null) {
-            val index = modes.indexOfFirst { it.id == focusModeId }
+            val index = if (category == PromptCategory.BUILT_IN) {
+                val group = AdvancedPromptRegistry.groupOf(focusModeId)
+                builtInGroupsExpanded[group] = true
+                val preceding = PromptGroup.entries.takeWhile { it != group }.sumOf {
+                    1 + if (builtInGroupsExpanded[it] == true) grouped[it].orEmpty().size else 0
+                }
+                preceding + 1 + grouped[group].orEmpty().indexOfFirst { it.id == focusModeId }
+            } else modes.indexOfFirst { it.id == focusModeId }
             if (index >= 0) {
+                if (category == PromptCategory.BUILT_IN)
+                    snapshotFlow { listState.layoutInfo.totalItemsCount }.first { it > index }
                 if (listState.layoutInfo.visibleItemsInfo.none { it.key == focusModeId })
                     listState.scrollToItem(index)
                 onFocusHandled()
@@ -899,10 +1152,28 @@ private fun ModesPage(state: ReaderState,
             LazyColumn(modifier = Modifier.weight(1f).fillMaxWidth(), state = listState,
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 contentPadding = PaddingValues(vertical = 4.dp)) {
-                items(modes, key = { it.id }) { mode ->
-                    ModeCard(mode, onEdit,
-                        onRestore = if (mode.builtIn) ({ pendingRestore = mode }) else null,
-                        onDelete = if (mode.builtIn) null else ({ pendingDelete = mode }))
+                if (category == PromptCategory.BUILT_IN) {
+                    PromptGroup.entries.forEach { group ->
+                        val groupModes = grouped[group].orEmpty()
+                        item(key = "group_${group.name}") {
+                            OutlinedCard(Modifier.fillMaxWidth()) {
+                                Row(Modifier.fillMaxWidth().clickable {
+                                    builtInGroupsExpanded[group] = builtInGroupsExpanded[group] != true
+                                }.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    UiText("${group.title}（${groupModes.size}）",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        modifier = Modifier.weight(1f))
+                                    ExpandCollapseArrow(builtInGroupsExpanded[group] == true)
+                                }
+                            }
+                        }
+                        if (builtInGroupsExpanded[group] == true) items(groupModes, key = { it.id }) { mode ->
+                            ModeCard(mode, onEdit, onRestore = { pendingRestore = mode }, onDelete = null)
+                        }
+                    }
+                } else items(modes, key = { it.id }) { mode ->
+                    ModeCard(mode, onEdit, onRestore = null,
+                        onDelete = { pendingDelete = mode })
                 }
             }
         }
@@ -911,7 +1182,7 @@ private fun ModesPage(state: ReaderState,
         }
     }
     pendingRestore?.let { mode ->
-        ConfirmModeActionDialog("恢复默认提示词？", "将从 APK 内置文件恢复“${mode.name}”的提示词正文。",
+        ConfirmModeActionDialog("恢复默认提示词？", "将从 APK 内置文件恢复“${mode.name}”的名称和提示词正文。",
             onConfirm = { onRestore(mode.id); pendingRestore = null },
             onDismiss = { pendingRestore = null })
     }

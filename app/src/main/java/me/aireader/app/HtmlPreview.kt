@@ -74,7 +74,7 @@ pre, code { font-family: ui-monospace, monospace; }
                         if (activeFont != null && request.url.toString() == fontUrl) {
                             return try {
                                 val file = fontRepository.file(activeFont)
-                                if (fontRepository.load(activeFont) != null)
+                                if (file.isFile && file.length() in 12L..FontRepository.MAX_FONT_BYTES)
                                     WebResourceResponse("font/ttf", null, FileInputStream(file))
                                 else emptyResponse()
                             } catch (_: Exception) { emptyResponse() }

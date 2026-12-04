@@ -12,6 +12,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -19,18 +21,25 @@ import kotlinx.coroutines.withContext
 fun FontSettingsScreen(repository: FontRepository, snapshot: FontSnapshot, modifier: Modifier = Modifier) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
+    var importJob by remember { mutableStateOf<Job?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var preview by remember { mutableStateOf<Pair<String, Typeface>?>(null) }
     var pendingDelete by remember { mutableStateOf<ImportedFont?>(null) }
     val selected = snapshot.fonts.firstOrNull { it.id == snapshot.activeId }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
+        if (uri != null) importJob = scope.launch {
             busy = true
-            message = try {
+            try {
                 repository.import(uri)
-                "字体已导入，请预览后选择使用。"
-            } catch (error: Exception) { error.message ?: "字体导入失败。" }
-            busy = false
+                message = "字体已导入，请预览后选择使用。"
+            } catch (cancelled: CancellationException) {
+                message = "已取消导入。"
+                throw cancelled
+            } catch (error: Exception) {
+                message = if (error is java.io.IOException)
+                    "字体文件读取或保存失败，请检查文件和可用存储空间。"
+                else error.message ?: "字体导入失败，请检查文件和存储空间。"
+            } finally { busy = false; importJob = null }
         }
     }
 
@@ -100,6 +109,9 @@ fun FontSettingsScreen(repository: FontRepository, snapshot: FontSnapshot, modif
 
         Button(onClick = { launcher.launch(arrayOf("*/*")) },
             enabled = !busy, modifier = Modifier.fillMaxWidth()) { UiText("＋ 导入 TTF 字体") }
+        if (importJob?.isActive == true) TextButton(onClick = { importJob?.cancel() }) {
+            UiText("取消导入")
+        }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         message?.let { UiText(it, color = MaterialTheme.colorScheme.primary) }
     }

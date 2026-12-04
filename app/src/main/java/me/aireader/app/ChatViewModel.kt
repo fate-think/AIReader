@@ -44,6 +44,7 @@ data class ChatUiState(
     val autoSave: Boolean = true,
     val autoSaveReady: Boolean = false,
     val pendingSwitch: Boolean = false,
+    val navigationCancelCount: Int = 0,
     val message: String? = null
 )
 
@@ -151,7 +152,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resolveSwitch(choice: String) {
         val target = pending ?: return
-        if (choice == "cancel") { pending = null; _state.value = _state.value.copy(pendingSwitch = false); return }
+        if (choice == "cancel") {
+            pending = null
+            _state.value = _state.value.copy(pendingSwitch = false,
+                navigationCancelCount = _state.value.navigationCancelCount + 1)
+            return
+        }
         viewModelScope.launch {
             try {
                 if (choice == "save" && _state.value.dirty && !saveCurrent()) return@launch

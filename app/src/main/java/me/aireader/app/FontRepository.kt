@@ -8,6 +8,8 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -16,6 +18,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.UUID
 
@@ -29,6 +32,12 @@ class FontRepository(context: Context) {
     private val directory = File(app.filesDir, "imported_fonts")
     private val snapshotKey = stringPreferencesKey("font_snapshot_v1")
     private val mutex = Mutex()
+    private val cacheLock = Any()
+    private val typefaceCache = object : LinkedHashMap<String, CachedTypeface>(2, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedTypeface>?): Boolean = size > 2
+    }
+    private data class CachedTypeface(val length: Long, val modified: Long,
+                                      val sha256: String, val typeface: Typeface)
     val snapshots: Flow<FontSnapshot> = app.fontDataStore.data.map { preferences ->
         decode(preferences[snapshotKey])
     }
@@ -40,14 +49,33 @@ class FontRepository(context: Context) {
 
     fun load(font: ImportedFont): Typeface? = try {
         val target = file(font)
-        if (!target.isFile || target.length() !in 12L..MAX_FONT_BYTES) null
-        else Typeface.createFromFile(target)
-    } catch (_: Exception) { null }
+        synchronized(cacheLock) {
+            val length = target.length()
+            if (!target.isFile || length !in 12L..MAX_FONT_BYTES) {
+                typefaceCache.remove(font.id)
+                null
+            } else {
+                val modified = target.lastModified()
+                val cached = typefaceCache[font.id]
+                if (cached != null && cached.length == length && cached.modified == modified &&
+                    cached.sha256 == font.sha256) cached.typeface
+                else Typeface.createFromFile(target).also {
+                    typefaceCache[font.id] = CachedTypeface(length, modified, font.sha256, it)
+                }
+            }
+        }
+    } catch (_: Exception) {
+        synchronized(cacheLock) { typefaceCache.remove(font.id) }
+        null
+    }
 
     suspend fun import(uri: Uri): ImportedFont = mutex.withLock {
         withContext(Dispatchers.IO) {
-            val name = queryName(uri)?.take(120)?.ifBlank { "未命名字体.ttf" } ?: "未命名字体.ttf"
-            directory.mkdirs()
+            val (displayName, reportedSize) = queryFileInfo(uri)
+            val name = displayName?.take(120)?.ifBlank { "未命名字体.ttf" } ?: "未命名字体.ttf"
+            if (reportedSize != null && reportedSize > MAX_FONT_BYTES) error(FONT_TOO_LARGE_MESSAGE)
+            if (!directory.isDirectory && !directory.mkdirs()) throw IOException("无法创建字体存储目录。")
+            directory.listFiles()?.filter { it.name.endsWith(".part") }?.forEach { it.delete() }
             val id = UUID.randomUUID().toString()
             val temporary = File(directory, "$id.part")
             val destination = File(directory, "$id.ttf")
@@ -56,20 +84,23 @@ class FontRepository(context: Context) {
                 var count = 0L
                 app.contentResolver.openInputStream(uri)?.use { input ->
                     temporary.outputStream().use { output ->
-                        val buffer = ByteArray(8192)
+                        val buffer = ByteArray(64 * 1024)
                         while (true) {
+                            currentCoroutineContext().ensureActive()
                             val read = input.read(buffer)
                             if (read < 0) break
+                            if (read == 0) continue
                             count += read
-                            if (count > MAX_FONT_BYTES) error("字体文件超过 20 MB。")
+                            if (count > MAX_FONT_BYTES) error(FONT_TOO_LARGE_MESSAGE)
                             digest.update(buffer, 0, read)
                             output.write(buffer, 0, read)
                         }
                     }
                 } ?: error("无法读取选中的文件。")
                 if (count < 12 || !isTrueType(temporary)) error("请选择有效的 TTF 字体。")
-                try { Typeface.createFromFile(temporary) }
+                val face = try { Typeface.createFromFile(temporary) }
                 catch (_: Exception) { error("字体文件无法加载。") }
+                currentCoroutineContext().ensureActive()
                 val hash = digest.digest().joinToString("") { "%02x".format(it) }
                 var imported: ImportedFont? = null
                 app.fontDataStore.edit { preferences ->
@@ -79,10 +110,14 @@ class FontRepository(context: Context) {
                     imported = ImportedFont(id, name, hash)
                     preferences[snapshotKey] = encode(current.copy(fonts = current.fonts + imported!!))
                 }
+                synchronized(cacheLock) {
+                    typefaceCache[id] = CachedTypeface(destination.length(), destination.lastModified(), hash, face)
+                }
                 imported!!
             } catch (error: Exception) {
                 temporary.delete()
                 destination.delete()
+                synchronized(cacheLock) { typefaceCache.remove(id) }
                 throw error
             }
         }
@@ -122,6 +157,7 @@ class FontRepository(context: Context) {
                     removed = true
                 }
                 tombstone?.delete()
+                if (removed) synchronized(cacheLock) { typefaceCache.remove(id) }
                 removed
             } catch (error: Exception) {
                 if (tombstone?.exists() == true) tombstone?.renameTo(original!!)
@@ -130,11 +166,19 @@ class FontRepository(context: Context) {
         }
     }
 
-    private fun queryName(uri: Uri): String? = try {
-        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-            if (it.moveToFirst()) it.getString(0) else null
-        }
-    } catch (_: Exception) { null }
+    private fun queryFileInfo(uri: Uri): Pair<String?, Long?> = try {
+        app.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+            null, null, null)?.use {
+            if (!it.moveToFirst()) null to null else {
+                val nameIndex = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = it.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIndex >= 0 && !it.isNull(nameIndex)) it.getString(nameIndex) else null
+                val size = if (sizeIndex >= 0 && !it.isNull(sizeIndex)) it.getLong(sizeIndex).takeIf { value -> value >= 0 }
+                    else null
+                name to size
+            }
+        } ?: (null to null)
+    } catch (_: Exception) { null to null }
 
     private fun isTrueType(file: File): Boolean = file.inputStream().use { stream ->
         val header = ByteArray(4)
@@ -159,5 +203,8 @@ class FontRepository(context: Context) {
         return FontSnapshot(fonts, json.optString("active").takeIf { it.isNotBlank() && it != "null" })
     }
 
-    companion object { const val MAX_FONT_BYTES = 20L * 1024 * 1024 }
+    companion object {
+        const val MAX_FONT_BYTES = 100L * 1024 * 1024
+        private const val FONT_TOO_LARGE_MESSAGE = "字体文件超过 100 MB。"
+    }
 }
