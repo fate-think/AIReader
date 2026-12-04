@@ -25,7 +25,7 @@ private val autoSaveKey = booleanPreferencesKey("auto_save_chat")
 
 enum class ChatWorkspace { NORMAL, CONTEXT }
 data class TemporaryAnswer(val questionId: String, val originalAnswerId: String,
-    val markdown: String, val status: ChatAnswerStatus, val message: String?)
+    val markdown: String, val status: ChatAnswerStatus, val message: String?, val thinking: String)
 data class ChatUiState(
     val workspace: ChatWorkspace? = null,
     val current: ChatConversation? = null,
@@ -371,14 +371,16 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         if (running.regenerate && status != ChatAnswerStatus.SUCCESS) {
             _state.value = _state.value.copy(temporary = TemporaryAnswer(running.question.id,
-                running.originalAnswerId.orEmpty(), running.text.toString(), status, error),
+                running.originalAnswerId.orEmpty(), running.text.toString(), status, error,
+                running.thinking.toString()),
                 generating = false, generationQuestion = null, generationQuestionId = null,
                 generatedText = "", thinking = "", message = error)
             return
         }
         val version = if (running.regenerate) old.answers.count { it.questionId == running.question.id } + 1 else 1
         val answer = ChatAnswerEntity(UUID.randomUUID().toString(), running.question.id,
-            running.text.toString(), status, running.modelId, now, version)
+            running.text.toString(), status, running.modelId, now, version,
+            running.thinking.toString().takeIf { it.isNotBlank() })
         val questions = if (running.regenerate) old.questions.map {
             if (it.id == running.question.id) it.copy(selectedAnswerId = answer.id) else it
         } else old.questions + running.question.copy(selectedAnswerId = answer.id)

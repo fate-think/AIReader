@@ -37,44 +37,19 @@ private fun ApiSettings.withoutKeyStatus(): ApiSettings =
     copy(hasApiKey = false, keyNeedsReentry = false)
 
 @Composable
-fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier = Modifier,
-                       quickReadPreference: QuickReadPreference? = null, quickReadAllowed: Boolean = false,
-                       onQuickReadToggle: (Boolean) -> Unit = {},
-                       onOpenNotificationSettings: () -> Unit = {}) {
+fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier = Modifier) {
     val entries = settingsHomeDestinations.map { destination -> when (destination) {
         SettingsDestination.API_LIST -> Triple(destination, "模型、思考深度、超时与重试", R.drawable.ic_smart_toy)
         SettingsDestination.APPEARANCE -> Triple(destination, "跟随系统、浅色、深色", R.drawable.ic_dark_mode)
         SettingsDestination.FONTS -> Triple(destination, "导入、预览与管理应用字体", R.drawable.ic_font)
         SettingsDestination.LANGUAGE -> Triple(destination, "简体中文、繁體中文、English", null)
+        SettingsDestination.QUICK_READ -> Triple(destination, "通知栏快捷入口、剪贴板阅读", R.drawable.ic_quick_read_notification)
         SettingsDestination.HISTORY_DATA -> Triple(destination, "自动保存、原文存储、记录管理", R.drawable.ic_history)
         SettingsDestination.ABOUT -> Triple(destination, "版本信息、应用说明", null)
         else -> error("不是设置首页菜单")
     } }
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(12.dp),
         contentPadding = PaddingValues(16.dp)) {
-        item {
-            ElevatedCard(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp)) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            UiText("快捷阅读通知", style = MaterialTheme.typography.titleMedium)
-                            UiText("在通知栏显示剪贴板阅读快捷入口",
-                                style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Switch(checked = quickReadPreference?.enabled == true,
-                            enabled = quickReadPreference != null,
-                            onCheckedChange = onQuickReadToggle)
-                    }
-                    if (quickReadPreference?.enabled == true) {
-                        UiText(if (quickReadAllowed) "通知可用" else "系统通知权限或渠道已关闭",
-                            style = MaterialTheme.typography.bodySmall)
-                        if (!quickReadAllowed) TextButton(onClick = onOpenNotificationSettings) {
-                            UiText("打开系统通知设置")
-                        }
-                    }
-                }
-            }
-        }
         items(entries) { (destination, description, icon) ->
             ElevatedCard(modifier = Modifier.fillMaxWidth().clickable { onOpen(destination) }) {
                 ListItem(headlineContent = { UiText(destination.title) },
@@ -86,6 +61,39 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
                     trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null) })
             }
         }
+    }
+}
+
+@Composable
+fun QuickReadSettingsScreen(preference: QuickReadPreference?, allowed: Boolean,
+                            onToggle: (Boolean) -> Unit, onOpenNotificationSettings: () -> Unit,
+                            modifier: Modifier = Modifier) {
+    Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                UiText("通知栏快捷入口", style = MaterialTheme.typography.titleMedium)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    UiText("启用快捷阅读通知", modifier = Modifier.weight(1f))
+                    Switch(checked = preference?.enabled == true, enabled = preference != null,
+                        onCheckedChange = onToggle)
+                }
+                UiText("在通知栏显示「剪贴板阅读」快捷入口")
+                UiText("当前状态：${if (preference?.enabled != true) "未启用" else if (allowed) "通知可用" else "系统通知权限或渠道已关闭"}",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                UiText("功能说明", style = MaterialTheme.typography.titleMedium)
+                UiText("复制文字后，下拉通知栏即可快速打开 AI 阅读。\n\n点击 AIReader 快捷通知后，自动打开应用并导入剪贴板文字。\n\n不会自动开始 AI 阅读，仍需用户手动点击生成。")
+            }
+        }
+        OutlinedButton(onClick = onOpenNotificationSettings, modifier = Modifier.fillMaxWidth()) {
+            UiText("管理通知权限")
+        }
+        UiText("系统通知权限关闭时，快捷阅读通知可能无法显示。",
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 

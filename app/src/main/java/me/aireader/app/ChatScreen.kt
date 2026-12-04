@@ -129,6 +129,8 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                     Box {
                         TextButton(onClick = { menuOpen = true }) { UiText("···") }
                         DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                            DropdownMenuItem(text = { UiText("新的对话") }, enabled = !state.generating,
+                                onClick = { menuOpen = false; model.openNormal() })
                             DropdownMenuItem(text = { UiText("保存对话") },
                                 enabled = state.dirty && !state.generating,
                                 onClick = { menuOpen = false; model.save() })
@@ -222,6 +224,7 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                         OutlinedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 UiText("AI · ${answer.modelId}", style = MaterialTheme.typography.labelMedium)
+                                ChatThinking(answer.thinking, answer.id)
                                 if (answer.markdown.isNotEmpty()) MarkdownMessage(answer.markdown)
                                 if (answer.status != ChatAnswerStatus.SUCCESS) UiText(
                                     if (answer.status == ChatAnswerStatus.STOPPED) "已停止" else "生成失败")
@@ -258,6 +261,7 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
                                     HorizontalDivider()
                                     UiText(if (temp.status == ChatAnswerStatus.STOPPED)
                                         "临时结果 · 已停止" else "临时结果 · 失败")
+                                    ChatThinking(temp.thinking, "temporary_${temp.questionId}")
                                     if (temp.markdown.isNotEmpty()) MarkdownMessage(temp.markdown)
                                     temp.message?.let { UiText(it, color = MaterialTheme.colorScheme.error) }
                                     Row {
@@ -322,12 +326,32 @@ fun ChatScreen(state: ChatUiState, model: ChatViewModel, reader: ReaderViewModel
 private fun ChatGeneration(state: ChatUiState) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         UiText(state.generationStatus, style = MaterialTheme.typography.labelMedium)
-        if (state.thinking.isNotEmpty()) {
+        if (state.thinking.isNotBlank()) {
             var expanded by remember { mutableStateOf(false) }
-            TextButton(onClick = { expanded = !expanded }) { UiText(if (expanded) "收起思考" else "展开思考") }
+            TextButton(onClick = { expanded = !expanded }) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    UiText(if (expanded) "收起思考" else "展开思考")
+                    ExpandCollapseArrow(expanded)
+                }
+            }
             if (expanded) Text(state.thinking, style = MaterialTheme.typography.bodySmall)
         }
         if (state.generatedText.isNotEmpty()) MarkdownMessage(state.generatedText)
+    }
+}
+
+@Composable
+private fun ChatThinking(thinking: String?, versionId: String) {
+    if (thinking.isNullOrBlank()) return
+    var expanded by remember(versionId) { mutableStateOf(false) }
+    Column {
+        TextButton(onClick = { expanded = !expanded }) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                UiText(if (expanded) "收起思考" else "展开思考")
+                ExpandCollapseArrow(expanded)
+            }
+        }
+        if (expanded) Text(thinking, style = MaterialTheme.typography.bodySmall)
     }
 }
 

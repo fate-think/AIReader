@@ -2,7 +2,8 @@ package me.aireader.app
 
 /** Stable grouping for built-in prompts; display names remain user-editable. */
 enum class PromptGroup(val title: String) {
-    COMMON("常用提示词"),
+    COMMON("常用选项 · 信息提取"),
+    COMMON_ANALYSIS("常用选项 · 分析总结"),
     ARGUMENT("01 论证类〔哲学·学术〕"),
     NARRATIVE("02 叙事类〔小说·传记〕"),
     EXPLANATION("03 解释类〔科普·知识文章〕"),
@@ -89,6 +90,9 @@ object AdvancedPromptRegistry {
     )
     private val byId = entries.associateBy { it.id }
     fun find(id: String): BuiltInPromptSpec? = byId[id]
-    fun groupOf(id: String): PromptGroup = byId[id]?.group ?: PromptGroup.COMMON
+    fun groupOf(id: String): PromptGroup = byId[id]?.group ?: when (id) {
+        "builtin.full_analysis.v1", "builtin.full_analysis.v2" -> PromptGroup.COMMON_ANALYSIS
+        else -> PromptGroup.COMMON
+    }
     fun isAdvanced(id: String): Boolean = id in byId
 }

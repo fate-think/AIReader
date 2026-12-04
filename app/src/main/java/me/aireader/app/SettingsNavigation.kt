@@ -7,6 +7,7 @@ enum class SettingsDestination(val title: String) {
     APPEARANCE("夜间模式"),
     FONTS("字体设置"),
     LANGUAGE("语言"),
+    QUICK_READ("快捷阅读通知"),
     HISTORY_DATA("阅读历史与对话记录"),
     HISTORY_LIST("阅读历史"),
     HISTORY_DETAIL("历史报告"),
@@ -14,7 +15,7 @@ enum class SettingsDestination(val title: String) {
 
     fun parent(): SettingsDestination? = when (this) {
         HOME -> null
-        API_LIST, APPEARANCE, FONTS, LANGUAGE, HISTORY_DATA, ABOUT -> HOME
+        API_LIST, APPEARANCE, FONTS, LANGUAGE, QUICK_READ, HISTORY_DATA, ABOUT -> HOME
         API_EDIT -> API_LIST
         HISTORY_LIST -> HISTORY_DATA
         HISTORY_DETAIL -> HISTORY_LIST
@@ -26,6 +27,7 @@ val settingsHomeDestinations = listOf(
     SettingsDestination.APPEARANCE,
     SettingsDestination.FONTS,
     SettingsDestination.LANGUAGE,
+    SettingsDestination.QUICK_READ,
     SettingsDestination.HISTORY_DATA,
     SettingsDestination.ABOUT
 )

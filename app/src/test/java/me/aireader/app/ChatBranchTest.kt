@@ -10,8 +10,10 @@ class ChatBranchTest {
         null, null, null, 1, 1)
     private val q1 = ChatQuestionEntity("q1", "s", null, "first", null, "a1", 1)
     private val q2 = ChatQuestionEntity("q2", "s", "a1", "second", null, "a2", 2)
-    private val a1 = ChatAnswerEntity("a1", "q1", "old", ChatAnswerStatus.SUCCESS, "model", 1, 1)
-    private val a1b = ChatAnswerEntity("a1b", "q1", "new", ChatAnswerStatus.SUCCESS, "model", 3, 2)
+    private val a1 = ChatAnswerEntity("a1", "q1", "old", ChatAnswerStatus.SUCCESS, "model", 1, 1,
+        "first thinking")
+    private val a1b = ChatAnswerEntity("a1b", "q1", "new", ChatAnswerStatus.SUCCESS, "model", 3, 2,
+        "regenerated thinking")
     private val a2 = ChatAnswerEntity("a2", "q2", "later", ChatAnswerStatus.SUCCESS, "model", 2, 1)
 
     @Test fun switchingEarlyAnswerRestoresItsWholeDescendantPath() {
@@ -19,6 +21,8 @@ class ChatBranchTest {
         assertEquals(listOf("q1", "q2"), ChatBranch.visible(original).map { it.first.id })
         val branched = original.copy(questions = listOf(q1.copy(selectedAnswerId = "a1b"), q2))
         assertEquals(listOf("q1"), ChatBranch.visible(branched).map { it.first.id })
+        assertEquals("regenerated thinking", ChatBranch.visible(branched).single().second.thinking)
+        assertEquals("first thinking", ChatBranch.visible(original).first().second.thinking)
         assertEquals(listOf("q1", "q2"), ChatBranch.visible(original).map { it.first.id })
     }
 

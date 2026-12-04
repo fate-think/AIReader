@@ -14,6 +14,8 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 enum class ChatKind { NORMAL_CHAT, ARTICLE_CONTEXT, READING_FOLLOWUP }
@@ -60,7 +62,8 @@ data class ChatAnswerEntity(
     val status: ChatAnswerStatus,
     val modelId: String,
     val createdAt: Long,
-    val version: Int
+    val version: Int,
+    val thinking: String? = null
 )
 
 data class ChatSummary(val id: String, val kind: ChatKind, val title: String,
@@ -133,15 +136,20 @@ abstract class ChatDao {
 
 /** A separate database leaves the existing reading-history schema and queries untouched. */
 @Database(entities = [ChatSessionEntity::class, ChatQuestionEntity::class, ChatAnswerEntity::class],
-    version = 1, exportSchema = true)
+    version = 2, exportSchema = true)
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE chat_answers ADD COLUMN thinking TEXT")
+            }
+        }
         @Volatile private var instance: ChatDatabase? = null
         fun get(context: Context): ChatDatabase = instance ?: synchronized(this) {
             instance ?: Room.databaseBuilder(context.applicationContext, ChatDatabase::class.java,
-                "ai_conversations.db").build().also { instance = it }
+                "ai_conversations.db").addMigrations(MIGRATION_1_2).build().also { instance = it }
         }
     }
 }

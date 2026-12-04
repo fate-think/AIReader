@@ -133,10 +133,17 @@ class PromptRepositoryTest {
 
     @Test fun advancedRegistryHasCorrectCountsAndStableOrder() {
         val entries = AdvancedPromptRegistry.entries
+        assertEquals(9, PromptGroup.entries.size)
+        assertEquals(PromptGroup.COMMON_ANALYSIS,
+            AdvancedPromptRegistry.groupOf("builtin.full_analysis.v1"))
+        assertEquals(PromptGroup.COMMON_ANALYSIS,
+            AdvancedPromptRegistry.groupOf("builtin.full_analysis.v2"))
+        assertEquals(PromptGroup.COMMON,
+            AdvancedPromptRegistry.groupOf("builtin.keypoints.v1"))
         assertEquals(68, entries.size)
         assertEquals(68, entries.map { it.id }.toSet().size)
         assertEquals(8, entries.count { it.group == PromptGroup.ARGUMENT })
-        PromptGroup.entries.drop(2).forEach { group ->
+        PromptGroup.entries.drop(3).forEach { group ->
             assertEquals(10, entries.count { it.group == group })
         }
         assertEquals("advanced.narrative.N2", entries.filter { it.group == PromptGroup.NARRATIVE }[1].id)
