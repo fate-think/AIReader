@@ -34,7 +34,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.Modifier
@@ -702,7 +701,6 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     val density = androidx.compose.ui.platform.LocalDensity.current
     var articleField by remember { mutableStateOf(TextFieldValue(state.article)) }
     var articleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var articleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     var editingArticle by remember { mutableStateOf(false) }
     LaunchedEffect(state.article) {
         if (articleField.text != state.article) {
@@ -711,14 +709,17 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 selection = TextRange(state.article.length))
         }
     }
-    LaunchedEffect(articleField.selection, articleField.text, articleLayout, articleCoordinates, viewportBottomPx) {
+    LaunchedEffect(articleField.selection, articleField.text, articleCoordinates, viewportBottomPx) {
         if (!editingArticle) return@LaunchedEffect
         val coordinates = articleCoordinates ?: return@LaunchedEffect
-        val layout = articleLayout ?: return@LaunchedEffect
-        val caret = layout.getCursorRect(articleField.selection.end.coerceIn(0, layout.layoutInput.text.length))
         val bounds = coordinates.boundsInRoot()
-        val caretBottom = (bounds.top + caret.bottom).coerceAtMost(bounds.bottom)
-        val overflow = caretBottom + with(density) { 20.dp.toPx() } - viewportBottomPx
+        val margin = with(density) { 20.dp.toPx() }
+        val targetBottom = when {
+            articleField.selection.end == articleField.text.length -> bounds.bottom
+            bounds.top >= viewportBottomPx -> bounds.top + with(density) { 40.dp.toPx() }
+            else -> return@LaunchedEffect
+        }
+        val overflow = targetBottom + margin - viewportBottomPx
         if (overflow > 0 && readerScroll.canScrollForward) {
             readerScroll.animateScrollTo(readerScroll.value + overflow.toInt())
         }
@@ -884,7 +885,6 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             },
             placeholder = { UiText("在这里粘贴文章") },
             maxLines = 10,
-            onTextLayout = { articleLayout = it },
             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp)
                 .onGloballyPositioned { articleCoordinates = it })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
