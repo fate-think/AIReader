@@ -25,6 +25,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
@@ -35,7 +37,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -255,6 +260,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     var previewOpen by rememberSaveable { mutableStateOf(false) }
     var markdownFullscreen by rememberSaveable { mutableStateOf(false) }
     val readerScroll = rememberScrollState()
+    var readerViewportTopPx by remember { mutableFloatStateOf(0f) }
     var readerViewportBottomPx by remember { mutableFloatStateOf(0f) }
     var htmlPreview by remember { mutableStateOf<String?>(null) }
     var historyPreviewMarkdown by remember { mutableStateOf<String?>(null) }
@@ -469,7 +475,20 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         modifier = Modifier.imePadding(),
         snackbarHost = { SnackbarHost(snackbarHostState,
             modifier = Modifier.padding(bottom = if (page == BottomTab.PROMPTS.index &&
-                !creating && editingId == null) 72.dp else 0.dp)) },
+                !creating && editingId == null) 72.dp else 0.dp)) { data ->
+            if (data.visuals.message == "安静点，要开始读书啦") {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Surface(shape = androidx.compose.foundation.shape.CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        border = androidx.compose.foundation.BorderStroke(1.dp,
+                            MaterialTheme.colorScheme.outlineVariant)) {
+                        UiText(data.visuals.message,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
+                    }
+                }
+            } else Snackbar(data)
+        } },
         topBar = { Surface(
             modifier = Modifier.fillMaxWidth(),
             color = MaterialTheme.colorScheme.surface,
@@ -517,7 +536,11 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         } }
     ) { padding ->
         val modifier = Modifier.fillMaxSize().padding(padding)
-            .onGloballyPositioned { readerViewportBottomPx = it.boundsInRoot().bottom }
+            .onGloballyPositioned {
+                val bounds = it.boundsInRoot()
+                readerViewportTopPx = bounds.top
+                readerViewportBottomPx = bounds.bottom
+            }
             .verticalScroll(readerScroll).padding(16.dp)
         val nestedModifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)
         when {
@@ -542,7 +565,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                         activity.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
                             putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
                         })
-                    }, modifier = modifier)
+                    }, modifier = Modifier.fillMaxSize().padding(padding))
                 SettingsDestination.API_LIST -> ApiSettingsList(state, model,
                     onEdit = { id -> apiEditorId = id; settingsDestination = SettingsDestination.API_EDIT },
                     onAdd = { apiCreating = true; apiEditorId = null; settingsDestination = SettingsDestination.API_EDIT },
@@ -620,9 +643,10 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 onNewChat = chatModel::openNormal,
                 onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
                 onContextHistory = chatModel::openContextHistory,
-                onAdvancedSelected = {
+                onModeSelected = {
                     promptActionScope.launch {
                         snackbarHostState.currentSnackbarData?.dismiss()
+                        withFrameNanos { }
                         withTimeoutOrNull(2500L) {
                             snackbarHostState.showSnackbar("安静点，要开始读书啦",
                                 duration = SnackbarDuration.Indefinite)
@@ -630,7 +654,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     }
                 },
                 onFullscreen = { markdownFullscreen = true }, readerScroll = readerScroll,
-                viewportBottomPx = readerViewportBottomPx,
+                viewportTopPx = readerViewportTopPx, viewportBottomPx = readerViewportBottomPx,
                 modifier = modifier)
             page == BottomTab.PROMPTS.index -> ModesPage(state, category = promptCategory,
                 onCategoryChange = { promptCategory = it },
@@ -661,21 +685,19 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         dismissButton = { TextButton(onClick = { confirmDiscardPrompt = false }) { UiText("继续编辑") } })
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        previewTheme: HtmlDocumentTheme,
                        onHtmlPreview: (String) -> Unit,
                        onArticleChat: () -> Unit, onNewChat: () -> Unit,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
-                       onAdvancedSelected: () -> Unit,
+                       onModeSelected: () -> Unit,
                        onFullscreen: () -> Unit, readerScroll: androidx.compose.foundation.ScrollState,
-                       viewportBottomPx: Float,
+                       viewportTopPx: Float, viewportBottomPx: Float,
                        modifier: Modifier) {
-    var infoExpanded by remember { mutableStateOf(false) }
-    var analysisExpanded by remember { mutableStateOf(false) }
-    var advancedExpanded by remember { mutableStateOf(false) }
-    val advancedGroupsExpanded = remember { mutableStateMapOf<PromptGroup, Boolean>() }
-    var apiExpanded by remember { mutableStateOf(false) }
+    var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
+    var pendingModeNotice by remember { mutableStateOf<String?>(null) }
     var showPreprocessSettings by remember { mutableStateOf(false) }
     var showUsageGuide by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<String?>(null) }
@@ -701,27 +723,38 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     val density = androidx.compose.ui.platform.LocalDensity.current
     var articleField by remember { mutableStateOf(TextFieldValue(state.article)) }
     var articleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var editingArticle by remember { mutableStateOf(false) }
+    var articleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+    val articleInteraction = remember { MutableInteractionSource() }
+    var articleEditVersion by remember { mutableIntStateOf(0) }
     LaunchedEffect(state.article) {
         if (articleField.text != state.article) {
-            editingArticle = false
+            articleEditVersion = 0
             articleField = TextFieldValue(state.article,
                 selection = TextRange(state.article.length))
         }
     }
-    LaunchedEffect(articleField.selection, articleField.text, articleCoordinates, viewportBottomPx) {
-        if (!editingArticle) return@LaunchedEffect
+    LaunchedEffect(articleEditVersion, articleLayout, articleCoordinates,
+        viewportTopPx, viewportBottomPx) {
+        if (articleEditVersion == 0) return@LaunchedEffect
+        withFrameNanos { }
         val coordinates = articleCoordinates ?: return@LaunchedEffect
+        val layout = articleLayout ?: return@LaunchedEffect
+        if (layout.layoutInput.text.length != articleField.text.length) return@LaunchedEffect
         val bounds = coordinates.boundsInRoot()
         val margin = with(density) { 20.dp.toPx() }
-        val targetBottom = when {
-            articleField.selection.end == articleField.text.length -> bounds.bottom
-            bounds.top >= viewportBottomPx -> bounds.top + with(density) { 40.dp.toPx() }
-            else -> return@LaunchedEffect
-        }
-        val overflow = targetBottom + margin - viewportBottomPx
+        val caret = layout.getCursorRect(articleField.selection.end.coerceIn(0, articleField.text.length))
+        // The text editor scrolls its own content to the caret. Clamp its layout coordinate
+        // to the visible TextField viewport before scrolling only the outer reading page.
+        val textTop = bounds.top + with(density) { 16.dp.toPx() }
+        val caretTop = (textTop + caret.top).coerceIn(bounds.top, bounds.bottom)
+        val caretBottom = (textTop + caret.bottom)
+            .coerceIn(bounds.top, bounds.bottom)
+        val overflow = caretBottom + margin - viewportBottomPx
         if (overflow > 0 && readerScroll.canScrollForward) {
             readerScroll.animateScrollTo(readerScroll.value + overflow.toInt())
+        } else if (caretTop - margin < viewportTopPx && readerScroll.canScrollBackward) {
+            readerScroll.animateScrollTo(readerScroll.value -
+                (viewportTopPx + margin - caretTop).toInt())
         }
     }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) {
@@ -762,115 +795,34 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     }
     var finalPreview by remember { mutableStateOf<FinalRequestPreview?>(null) }
     val currentMode = state.modes.firstOrNull { it.id == state.selectedModeId }
+    val currentApi = state.apiProfiles.firstOrNull { it.id == state.selectedApiProfileId }
+    LaunchedEffect(state.selectedModeId, configSheet) {
+        if (configSheet == null && pendingModeNotice == state.selectedModeId) {
+            pendingModeNotice = null
+            onModeSelected()
+        }
+    }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        UiText("当前阅读模式：${currentMode?.name ?: "未选择"}",
-            style = MaterialTheme.typography.titleMedium,
-            modifier = Modifier.fillMaxWidth())
         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        val currentApi = state.apiProfiles.firstOrNull { it.id == state.selectedApiProfileId }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             UiText("阅读配置", style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f))
             TextButton(onClick = { showUsageGuide = true }) { UiText("使用说明") }
         }
-        androidx.compose.material3.Text("${currentApi?.name ?: context.uiString("未载入")} · ${state.settings.modelId.ifBlank { context.uiString("未配置模型") }}",
-            style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-        Box {
-            TextButton(onClick = { apiExpanded = true }, enabled = state.apiProfiles.isNotEmpty()) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    UiText("切换 API 配置")
-                    ExpandCollapseArrow(apiExpanded)
-                }
-            }
-            DropdownMenu(expanded = apiExpanded, onDismissRequest = { apiExpanded = false }) {
-                state.apiProfiles.forEach { profile ->
-                    DropdownMenuItem(text = { androidx.compose.material3.Text("${profile.name} · ${profile.config.modelId.ifBlank { context.uiString("未配置模型") }}") },
-                        onClick = { model.selectApiProfile(profile.id); apiExpanded = false })
-                }
-            }
-        }
+        ReaderConfigurationCard(
+            title = currentApi?.name ?: context.uiString("未载入"),
+            detail = "${state.settings.modelId.ifBlank { context.uiString("未配置模型") }} · 思考：${state.globalApiSettings.reasoning.reasoningEffort.displayName}",
+            icon = R.drawable.ic_model_chip,
+            expanded = configSheet == ReaderConfigSheet.MODEL,
+            onClick = { configSheet = ReaderConfigSheet.MODEL })
+        ReaderConfigurationCard(
+            title = "当前阅读模式", detail = currentMode?.name ?: "未选择",
+            icon = R.drawable.ic_filter_funnel,
+            expanded = configSheet == ReaderConfigSheet.MODE,
+            onClick = { configSheet = ReaderConfigSheet.MODE })
         if (state.loaded && state.modes.isEmpty()) UiText("提示词数据读取失败：${state.storageError ?: "未知错误"}",
             color = MaterialTheme.colorScheme.error)
-        listOf(PromptGroup.COMMON to infoExpanded,
-            PromptGroup.COMMON_ANALYSIS to analysisExpanded).forEach { (group, open) ->
-        Box {
-            TextButton(onClick = {
-                if (group == PromptGroup.COMMON) infoExpanded = true else analysisExpanded = true
-            }) {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    UiText(group.title)
-                    ExpandCollapseArrow(open)
-                }
-            }
-            DropdownMenu(expanded = open, onDismissRequest = {
-                if (group == PromptGroup.COMMON) infoExpanded = false else analysisExpanded = false
-            }) {
-                state.modes.filter { it.builtIn && AdvancedPromptRegistry.groupOf(it.id) == group }
-                    .forEach { mode -> DropdownMenuItem(text = { androidx.compose.material3.Text(mode.name) },
-                    onClick = { model.selectMode(mode.id); infoExpanded = false; analysisExpanded = false }) }
-                if (group == PromptGroup.COMMON) {
-                    HorizontalDivider()
-                    UiText("我的自定义提示词", modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        style = MaterialTheme.typography.labelMedium)
-                    state.modes.filterNot { it.builtIn }.forEach { mode -> DropdownMenuItem(
-                        text = { androidx.compose.material3.Text(mode.name) },
-                        onClick = { model.selectMode(mode.id); infoExpanded = false }) }
-                }
-            }
-        }
-        }
-        Column(Modifier.fillMaxWidth()) {
-            Column(Modifier.fillMaxWidth()) {
-                Row(Modifier.fillMaxWidth().clickable { advancedExpanded = !advancedExpanded }
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    UiText("高级选项 · 分析总结", style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.weight(1f))
-                    ExpandCollapseArrow(advancedExpanded)
-                }
-                if (advancedExpanded) {
-                    OutlinedCard(Modifier.fillMaxWidth()) {
-                    Column {
-                    PromptGroup.entries.filter { it != PromptGroup.COMMON && it != PromptGroup.COMMON_ANALYSIS }.forEach { group ->
-                        val groupOpen = advancedGroupsExpanded[group] == true
-                        HorizontalDivider()
-                        Row(Modifier.fillMaxWidth().clickable {
-                            advancedGroupsExpanded[group] = !groupOpen
-                        }.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            UiText(group.title, style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.weight(1f))
-                            ExpandCollapseArrow(groupOpen)
-                        }
-                        if (groupOpen) state.modes.filter {
-                            it.builtIn && AdvancedPromptRegistry.groupOf(it.id) == group
-                        }.forEach { mode ->
-                            fun selectAdvanced() {
-                                model.selectMode(mode.id)
-                                advancedExpanded = false
-                                onAdvancedSelected()
-                            }
-                            Row(Modifier.fillMaxWidth().clickable { selectAdvanced() }
-                                .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                RadioButton(selected = mode.id == state.selectedModeId,
-                                    onClick = { selectAdvanced() })
-                                androidx.compose.material3.Text(mode.name,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
-                    }
-                    }
-                }
-            }
-        }
-        ReasoningQuickControl(state, model, enabled = !active, showChevron = true)
         }
         ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -878,15 +830,28 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             UiText("文章内容", style = MaterialTheme.typography.titleMedium)
             UiText("${state.article.length} 字", style = MaterialTheme.typography.bodySmall)
         }
-        OutlinedTextField(value = articleField, onValueChange = {
-                editingArticle = true
-                articleField = it
-                if (it.text != state.article) model.setArticle(it.text)
+        BasicTextField(value = articleField, onValueChange = { updated ->
+                val textChanged = updated.text !== articleField.text
+                articleField = updated
+                if (textChanged) {
+                    articleEditVersion++
+                    model.setArticle(updated.text)
+                }
             },
-            placeholder = { UiText("在这里粘贴文章") },
             maxLines = 10,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            interactionSource = articleInteraction,
+            onTextLayout = { articleLayout = it },
             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp)
-                .onGloballyPositioned { articleCoordinates = it })
+                .onGloballyPositioned { articleCoordinates = it },
+            decorationBox = { inner -> OutlinedTextFieldDefaults.DecorationBox(
+                value = articleField.text, innerTextField = inner,
+                enabled = true, singleLine = false,
+                visualTransformation = VisualTransformation.None,
+                interactionSource = articleInteraction,
+                placeholder = { UiText("在这里粘贴文章") }
+            ) })
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = onArticleChat, enabled = state.article.isNotBlank(),
                 modifier = Modifier.weight(1f)) { UiText("基于本文对话", textAlign = TextAlign.Center) }
@@ -1112,6 +1077,19 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             FinalRequestPreviewDialog(request, onDismiss = { finalPreview = null })
         }
     }
+    when (configSheet) {
+        ReaderConfigSheet.MODEL -> ModelReasoningSheet(state, model, onDismiss = { configSheet = null },
+            reasoningEnabled = !active)
+        ReaderConfigSheet.MODE -> ReaderModeSheet(state, onDismiss = { configSheet = null }) { mode ->
+            val changed = mode.id != state.selectedModeId
+            if (changed) {
+                pendingModeNotice = mode.id
+                model.selectMode(mode.id)
+            }
+            configSheet = null
+        }
+        null -> Unit
+    }
     if (showPreprocessSettings) PreprocessSettingsDialog(state.preprocessOptions,
         onSave = { model.savePreprocessOptions(it); showPreprocessSettings = false },
         onDismiss = { showPreprocessSettings = false })
@@ -1134,6 +1112,8 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         onDismiss = { confirmClearResult = false })
 }
 
+private enum class ReaderConfigSheet { MODEL, MODE }
+
 private val USAGE_GUIDE_TEXT = """【】具体步骤
 设置api
 常用选项或高级选项，选择一个模式
@@ -1147,7 +1127,7 @@ private val USAGE_GUIDE_TEXT = """【】具体步骤
 复制文字后，下拉通知栏，点击 快捷阅读通知
 
 【】技巧 2
-点击「预览最终发送内容」，点击「复制完整内容」，粘贴到其它AI客户端的 聊天对话框"""
+如果你没有api，点击「预览最终发送内容」，点击「复制完整内容」，粘贴到其它AI客户端的 聊天对话框"""
 
 @Composable
 private fun FinalRequestPreviewDialog(request: FinalRequestPreview, onDismiss: () -> Unit) {
