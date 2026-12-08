@@ -234,10 +234,17 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
     }
-    fun selectMode(id: String) = viewModelScope.launch {
-        try { promptRepository.select(id) }
+    fun selectMode(id: String, onComplete: (Boolean) -> Unit = {}) = viewModelScope.launch {
+        val saved = try {
+            promptRepository.select(id)
+            true
+        }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { _state.value = _state.value.copy(storageError = "无法保存阅读模式选择。") }
+        catch (_: Exception) {
+            _state.value = _state.value.copy(storageError = "无法保存阅读模式选择。")
+            false
+        }
+        onComplete(saved)
     }
     fun setArticle(value: String) { _state.value = _state.value.copy(article = value) }
     fun clearArticle() {
