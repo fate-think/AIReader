@@ -14,6 +14,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
@@ -26,6 +28,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.ext.gfm.tables.TableCell
 import org.commonmark.ext.gfm.tables.TablesExtension
@@ -92,26 +95,35 @@ object MarkdownDocument {
     } catch (_: Exception) { null }
 }
 
+private val LocalMarkdownFontScale = compositionLocalOf { 1f }
+
+@Composable
+private fun markdownStyle(style: TextStyle): TextStyle =
+    style.copy(fontSize = (style.fontSize.value * LocalMarkdownFontScale.current).sp)
+
 @Composable
 fun MarkdownResult(content: String, listState: LazyListState, streaming: Boolean,
-                   modifier: Modifier = Modifier, header: (@Composable () -> Unit)? = null) {
-    if (streaming) {
-        val chunks = remember(content) { MarkdownDocument.streamingChunks(content) }
-        LazyColumn(modifier = modifier.fillMaxSize(), state = listState,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
-            if (header != null) item { header() }
-            items(chunks) { Text(it, style = MaterialTheme.typography.bodyMedium) }
-        }
-    } else {
-        val blocks = remember(content) {
-            try { MarkdownDocument.blocks(content) } catch (_: Exception) { null }
-        }
-        LazyColumn(modifier = modifier.fillMaxSize(), state = listState,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (header != null) item { header() }
-            if (blocks == null) item { Text(content) }
-            else items(blocks) { MarkdownBlock(it) }
+                   modifier: Modifier = Modifier, header: (@Composable () -> Unit)? = null,
+                   fontSizePx: Int = 24) {
+    CompositionLocalProvider(LocalMarkdownFontScale provides fontSizePx / 24f) {
+        if (streaming) {
+            val chunks = remember(content) { MarkdownDocument.streamingChunks(content) }
+            LazyColumn(modifier = modifier.fillMaxSize(), state = listState,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                if (header != null) item { header() }
+                items(chunks) { Text(it, style = markdownStyle(MaterialTheme.typography.bodyMedium)) }
+            }
+        } else {
+            val blocks = remember(content) {
+                try { MarkdownDocument.blocks(content) } catch (_: Exception) { null }
+            }
+            LazyColumn(modifier = modifier.fillMaxSize(), state = listState,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (header != null) item { header() }
+                if (blocks == null) item { Text(content, style = markdownStyle(MaterialTheme.typography.bodyMedium)) }
+                else items(blocks) { MarkdownBlock(it) }
+            }
         }
     }
 }
@@ -151,7 +163,7 @@ private fun MarkdownBlock(node: Node) {
         is OrderedList -> MarkdownList(node, ordered = true)
         is TableBlock -> MarkdownTable(node)
         is ThematicBreak -> HorizontalDivider()
-        is HtmlBlock -> Text(node.literal, style = MaterialTheme.typography.bodyMedium)
+        is HtmlBlock -> Text(node.literal, style = markdownStyle(MaterialTheme.typography.bodyMedium))
         else -> MarkdownDocument.children(node).forEach { MarkdownBlock(it) }
     }
 }
@@ -163,7 +175,7 @@ private fun MarkdownList(node: Node, ordered: Boolean) {
             Row(Modifier.fillMaxWidth()) {
                 Text(if (ordered) "${MarkdownDocument.orderedNumber(node as OrderedList, index)}."
                     else "•", modifier = Modifier.width(28.dp),
-                    style = MaterialTheme.typography.bodyMedium)
+                    style = markdownStyle(MaterialTheme.typography.bodyMedium))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     MarkdownDocument.children(item).forEach { MarkdownBlock(it) }
                 }
@@ -176,7 +188,7 @@ private fun MarkdownList(node: Node, ordered: Boolean) {
 private fun CodeBlock(value: String) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
         Text(value.trimEnd('\n'), modifier = Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
-            style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+            style = markdownStyle(MaterialTheme.typography.bodySmall), fontFamily = FontFamily.Monospace)
     }
 }
 
@@ -210,7 +222,8 @@ private fun InlineMarkdown(node: Node, style: TextStyle, modifier: Modifier = Mo
     val text = remember(node, linkColor, codeBackground) {
         annotatedInline(node, linkColor, codeBackground)
     }
-    ClickableText(text = text, modifier = modifier, style = style.copy(color = MaterialTheme.colorScheme.onSurface)) {
+    ClickableText(text = text, modifier = modifier,
+        style = markdownStyle(style).copy(color = MaterialTheme.colorScheme.onSurface)) {
         text.getStringAnnotations("url", it, it).firstOrNull()?.item?.let { url ->
             try { uriHandler.openUri(url) } catch (_: Exception) { /* No suitable app for this link. */ }
         }

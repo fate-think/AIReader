@@ -325,7 +325,7 @@
     <string name="ui_324">高级模型参数</string>
     <string name="ui_326">默认 API 配置</string>
     <string name="ui_dyn_char_count">%1$s 字</string>
-    <string name="ui_dyn_font_size">HTML 阅读字号：%1$spx</string>
+    <string name="ui_dyn_font_size">阅读字号：%1$spx</string>
     <string name="ui_dyn_preprocess_count">处理前：%1$s 字符 · 处理后：%2$s 字符</string>
     <string name="ui_dyn_restore_prompt">将从 APK 内置文件恢复“%1$s”的提示词正文。</string>
     <string name="ui_dyn_delete_prompt">将删除“%1$s”。此操作不可撤销。</string>

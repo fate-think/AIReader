@@ -34,8 +34,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
@@ -262,7 +262,6 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     var previewOpen by rememberSaveable { mutableStateOf(false) }
     var markdownFullscreen by rememberSaveable { mutableStateOf(false) }
     val readerScroll = rememberScrollState()
-    val imeVisible = WindowInsets.ime.getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
     var readerViewportTopPx by remember { mutableFloatStateOf(0f) }
     var readerViewportBottomPx by remember { mutableFloatStateOf(0f) }
     var htmlPreview by remember { mutableStateOf<String?>(null) }
@@ -462,15 +461,23 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     }
     if (markdownFullscreen && state.result.isNotEmpty()) {
         BackHandler { markdownFullscreen = false }
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
-            Surface(shadowElevation = 2.dp) {
-                Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { markdownFullscreen = false }) { UiText("‹ 返回") }
-                    UiText("全屏查看", style = MaterialTheme.typography.titleMedium)
+        Surface(modifier = Modifier.fillMaxSize(),
+            color = CardDefaults.outlinedCardColors().containerColor) {
+            Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
+                Surface(shadowElevation = 2.dp) {
+                    Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { markdownFullscreen = false }) { UiText("‹ 返回") }
+                        UiText("全屏查看", style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx - 1) },
+                            enabled = state.htmlFontSizePx > 14) { UiText("A−") }
+                        OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx + 1) },
+                            enabled = state.htmlFontSizePx < 36) { UiText("A+") }
+                    }
                 }
+                MarkdownResult(state.result, rememberLazyListState(), streaming = false,
+                    modifier = Modifier.weight(1f), fontSizePx = state.htmlFontSizePx)
             }
-            MarkdownResult(state.result, rememberLazyListState(), streaming = false,
-                modifier = Modifier.weight(1f))
         }
         return
     }
@@ -514,7 +521,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         } },
-        bottomBar = { if (!imeVisible && !creating && editingId == null &&
+        bottomBar = { if (!creating && editingId == null &&
             !(page == BottomTab.SETTINGS.index && settingsDestination == SettingsDestination.API_EDIT)) NavigationBar {
             BottomTab.entries.forEach { tab ->
                 NavigationBarItem(selected = page == tab.index, onClick = {
@@ -726,60 +733,63 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     val scope = rememberCoroutineScope()
     val density = androidx.compose.ui.platform.LocalDensity.current
     var articleField by remember { mutableStateOf(TextFieldValue(state.article)) }
-    var articleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var startButtonCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var articleBounds by remember { mutableStateOf<Rect?>(null) }
+    var startButtonBounds by remember { mutableStateOf<Rect?>(null) }
     var articleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
     var articleLayoutVersion by remember { mutableIntStateOf(0) }
     val articleInteraction = remember { MutableInteractionSource() }
     var articleEditVersion by remember { mutableIntStateOf(0) }
+    var lastCorrectedEditVersion by remember { mutableIntStateOf(0) }
     var articleFocused by remember { mutableStateOf(false) }
     val readerDragging by readerScroll.interactionSource.collectIsDraggedAsState()
+    var lastCorrectedViewportTopPx by remember { mutableFloatStateOf(0f) }
+    var lastCorrectedViewportBottomPx by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(state.article) {
         if (articleField.text != state.article) {
             articleEditVersion = 0
+            lastCorrectedEditVersion = 0
             articleField = TextFieldValue(state.article,
                 selection = TextRange(state.article.length))
         }
     }
     LaunchedEffect(articleEditVersion, articleLayout, articleLayoutVersion,
-        viewportTopPx, viewportBottomPx, articleFocused) {
-        if (!articleFocused || readerDragging || viewportBottomPx <= viewportTopPx) return@LaunchedEffect
-        if (articleLayoutVersion != articleEditVersion) return@LaunchedEffect
-        withFrameNanos { }
-        val coordinates = articleCoordinates?.takeIf { it.isAttached } ?: return@LaunchedEffect
-        val button = startButtonCoordinates?.takeIf { it.isAttached } ?: return@LaunchedEffect
+        articleBounds, startButtonBounds, viewportTopPx, viewportBottomPx, articleFocused) {
+        val needsCheck = articleEditVersion != lastCorrectedEditVersion ||
+            (articleFocused && (viewportTopPx != lastCorrectedViewportTopPx ||
+                viewportBottomPx != lastCorrectedViewportBottomPx))
+        if (!needsCheck || readerDragging || viewportBottomPx <= viewportTopPx) return@LaunchedEffect
+        val bounds = articleBounds ?: return@LaunchedEffect
+        val buttonBounds = startButtonBounds ?: return@LaunchedEffect
         val layout = articleLayout ?: return@LaunchedEffect
         if (articleLayoutVersion != articleEditVersion ||
             layout.layoutInput.text.length != articleField.text.length) return@LaunchedEffect
-        val bounds = coordinates.boundsInRoot()
-        val buttonBounds = button.boundsInRoot()
         val margin = with(density) { 16.dp.toPx() }
         val caret = layout.getCursorRect(articleField.selection.end.coerceIn(0, articleField.text.length))
         // The text editor scrolls its own content to the caret. Clamp its layout coordinate
         // to the visible TextField viewport before scrolling only the outer reading page.
         val textTop = bounds.top + with(density) { 16.dp.toPx() }
         val caretTop = (textTop + caret.top).coerceIn(bounds.top, bounds.bottom)
-        val caretBottom = (textTop + caret.bottom)
-            .coerceIn(bounds.top, bounds.bottom)
         val scrollDelta = when {
             // A user may have scrolled past the editor before pasting again.
             bounds.bottom < viewportTopPx + margin ->
                 -ceil(viewportTopPx + margin - bounds.bottom).toInt()
-            caretTop < viewportTopPx + margin ->
-                -ceil(viewportTopPx + margin - caretTop).toInt()
             else -> {
-                val required = maxOf(buttonBounds.bottom, bounds.bottom, caretBottom) +
-                    margin - viewportBottomPx
+                val required = buttonBounds.bottom + margin - viewportBottomPx
                 // On cramped screens keep the caret above the toolbar even if the button
                 // cannot fit in the same visible area.
                 val allowed = (caretTop - viewportTopPx - margin).coerceAtLeast(0f)
                 ceil(required.coerceAtLeast(0f).coerceAtMost(allowed)).toInt()
             }
         }
-        if (scrollDelta != 0) {
-            val target = (readerScroll.value + scrollDelta).coerceIn(0, readerScroll.maxValue)
-            if (target != readerScroll.value) readerScroll.scrollTo(target)
+        val target = (readerScroll.value + scrollDelta).coerceIn(0, readerScroll.maxValue)
+        if (target != readerScroll.value) {
+            readerScroll.scrollTo(target)
+            // The positioned bounds change after scrolling; check them again before finishing.
+            return@LaunchedEffect
         }
+        lastCorrectedEditVersion = articleEditVersion
+        lastCorrectedViewportTopPx = viewportTopPx
+        lastCorrectedViewportBottomPx = viewportBottomPx
     }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) {
         model.completeMarkdownExport(it)
@@ -866,7 +876,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             },
             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp)
                 .onFocusChanged { articleFocused = it.isFocused }
-                .onGloballyPositioned { articleCoordinates = it },
+                .onGloballyPositioned { articleBounds = it.boundsInRoot() },
             decorationBox = { inner -> OutlinedTextFieldDefaults.DecorationBox(
                 value = articleField.text, innerTextField = inner,
                 enabled = true, singleLine = false,
@@ -876,7 +886,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             ) })
         Button(onClick = { if (active) model.stopReading() else requestReading() },
             enabled = active || state.article.isNotBlank(),
-            modifier = Modifier.fillMaxWidth().onGloballyPositioned { startButtonCoordinates = it }) {
+            modifier = Modifier.fillMaxWidth().onGloballyPositioned { startButtonBounds = it.boundsInRoot() }) {
             UiText(if (state.status == ReadingStatus.WaitingForRetry) "取消重试" else if (active) "停止生成" else "开始阅读")
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -985,7 +995,8 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 TextButton(onClick = { followResult = true }) { UiText("回到底部") }
             }
             OutlinedCard(Modifier.fillMaxWidth().height(360.dp)) {
-                MarkdownResult(state.result, resultScroll, streaming = active)
+                MarkdownResult(state.result, resultScroll, streaming = active,
+                    fontSizePx = state.htmlFontSizePx)
             }
         }
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),
@@ -1087,7 +1098,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             }
         }
         if (htmlBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-        UiText("HTML 阅读字号：${state.htmlFontSizePx}px", style = MaterialTheme.typography.bodySmall)
+        UiText("阅读字号：${state.htmlFontSizePx}px", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx - 1) },
                 enabled = state.htmlFontSizePx > 14) { UiText("A−") }
@@ -1203,7 +1214,7 @@ private fun PreprocessSettingsDialog(initial: PreprocessOptions, onSave: (Prepro
         },
         confirmButton = {
             TextButton(onClick = {
-                onSave(PreprocessOptions(enabled, count ?: 1, detectTitles, detectLists))
+                onSave(PreprocessOptions(enabled, count ?: initial.paraOnce, detectTitles, detectLists))
             }, enabled = validCount) { UiText("保存") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { UiText("取消") } })

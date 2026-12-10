@@ -5,9 +5,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class ArticlePreprocessorTest {
-    @Test fun newDefaultUsesOneNaturalParagraph() {
-        assertEquals(1, PreprocessOptions().paraOnce)
-        assertEquals("{段落1} 甲。\n{段落2} 乙。",
+    @Test fun newDefaultGroupsThreeNaturalParagraphs() {
+        assertEquals(3, PreprocessOptions().paraOnce)
+        assertEquals("{段落1} 甲。乙。",
             ArticlePreprocessor.process("甲。\n乙。", PreprocessOptions()))
     }
 

@@ -20,7 +20,7 @@ fun Context.uiString(source: String): String {
 private fun Context.uiDynamicString(source: String): String? {
     fun match(pattern: String): List<String>? = Regex(pattern).matchEntire(source)?.groupValues?.drop(1)
     match("(\\d+) 字")?.let { return getString(R.string.ui_dyn_char_count, it[0]) }
-    match("HTML 阅读字号：(\\d+)px")?.let { return getString(R.string.ui_dyn_font_size, it[0]) }
+    match("阅读字号：(\\d+)px")?.let { return getString(R.string.ui_dyn_font_size, it[0]) }
     match("处理前：(\\d+) 字符 · 处理后：(\\d+) 字符")?.let {
         return getString(R.string.ui_dyn_preprocess_count, it[0], it[1])
     }
