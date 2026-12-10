@@ -358,9 +358,10 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
             }
         }
     }
+    val showingHistoryReport = historyId != null && (page == BottomTab.HISTORY.index ||
+        page == BottomTab.SETTINGS.index && settingsDestination == SettingsDestination.HISTORY_DETAIL)
     LaunchedEffect(page, settingsDestination, historyId) {
-        if (historyId != null && (page == BottomTab.HISTORY.index ||
-                page == BottomTab.SETTINGS.index && settingsDestination == SettingsDestination.HISTORY_DETAIL)) {
+        if (showingHistoryReport) {
             historyModel.open(historyId!!)
         }
         else historyModel.closeDetail()
@@ -466,10 +467,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                         TextButton(onClick = { markdownFullscreen = false }) { UiText("‹ 返回") }
                         UiText("全屏查看", style = MaterialTheme.typography.titleMedium,
                             modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx - 1) },
-                            enabled = state.htmlFontSizePx > 14) { UiText("A−") }
-                        OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx + 1) },
-                            enabled = state.htmlFontSizePx < 36) { UiText("A+") }
+                        ReadingFontSizeButtons(state.htmlFontSizePx, model::setHtmlFontSize)
                     }
                 }
                 MarkdownResult(state.result, rememberLazyListState(), streaming = false,
@@ -501,7 +499,9 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
             color = MaterialTheme.colorScheme.surface,
             shadowElevation = 2.dp
         ) {
-            Row(modifier = Modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = 12.dp),
+            // A 48dp action plus 4dp on either side fits the history tab's usual 56dp bar.
+            val verticalPadding = if (showingHistoryReport && page == BottomTab.HISTORY.index) 4.dp else 12.dp
+            Row(modifier = Modifier.statusBarsPadding().padding(horizontal = 12.dp, vertical = verticalPadding),
                 verticalAlignment = Alignment.CenterVertically) {
                 if (creating || editingId != null) {
                     TextButton(onClick = requestPromptEditorExit, enabled = !editorSaving) { UiText("‹ 返回") }
@@ -516,6 +516,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     else -> if (settingsDestination == SettingsDestination.API_EDIT && apiCreating)
                         "新增 API 配置" else settingsDestination.title }, style = MaterialTheme.typography.headlineSmall,
                     modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (showingHistoryReport) ReadingFontSizeButtons(state.htmlFontSizePx, model::setHtmlFontSize)
             }
         } },
         bottomBar = { if (!creating && editingId == null &&
@@ -689,6 +690,12 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         text = { UiText("当前提示词还有尚未保存的内容。如果现在离开，本次修改将丢失。") },
         confirmButton = { TextButton(onClick = closePromptEditor) { UiText("放弃修改") } },
         dismissButton = { TextButton(onClick = { confirmDiscardPrompt = false }) { UiText("继续编辑") } })
+}
+
+@Composable
+private fun ReadingFontSizeButtons(size: Int, onChange: (Int) -> Unit) {
+    OutlinedButton(onClick = { onChange(size - 1) }, enabled = size > 14) { UiText("A−", maxLines = 1) }
+    OutlinedButton(onClick = { onChange(size + 1) }, enabled = size < 36) { UiText("A+", maxLines = 1) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1073,10 +1080,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         if (htmlBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         UiText("阅读字号：${state.htmlFontSizePx}px", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx - 1) },
-                enabled = state.htmlFontSizePx > 14) { UiText("A−") }
-            OutlinedButton(onClick = { model.setHtmlFontSize(state.htmlFontSizePx + 1) },
-                enabled = state.htmlFontSizePx < 36) { UiText("A+") }
+            ReadingFontSizeButtons(state.htmlFontSizePx, model::setHtmlFontSize)
         }
         state.resultActionMessage?.let { UiText(it, style = MaterialTheme.typography.bodySmall) }
         } }

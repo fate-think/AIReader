@@ -18,6 +18,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -28,7 +29,8 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.em
 import org.commonmark.ext.gfm.tables.TableBlock
 import org.commonmark.ext.gfm.tables.TableCell
 import org.commonmark.ext.gfm.tables.TablesExtension
@@ -95,17 +97,35 @@ object MarkdownDocument {
     } catch (_: Exception) { null }
 }
 
-private val LocalMarkdownFontScale = compositionLocalOf { 1f }
+// The shared block renderer also serves chat, which keeps its Material typography.
+private val LocalReadingMetrics = compositionLocalOf<MarkdownReadingMetrics?> { null }
+
+private class MarkdownReadingMetrics(private val fontScale: Float, bodyEm: Dp) {
+    val paragraphGap = bodyEm * 0.8f
+    val listItemGap = bodyEm * 0.5f
+
+    fun style(base: TextStyle, lineHeight: Float = BodyLineHeight): TextStyle =
+        base.copy(fontSize = base.fontSize * fontScale, lineHeight = lineHeight.em)
+
+    companion object {
+        const val BodyLineHeight = 1.6f // paragraphs and list items
+        const val HeadingLineHeight = 1.3f
+        const val CodeAndTableLineHeight = 1.5f
+    }
+}
 
 @Composable
-private fun markdownStyle(style: TextStyle): TextStyle =
-    style.copy(fontSize = (style.fontSize.value * LocalMarkdownFontScale.current).sp)
+private fun markdownStyle(style: TextStyle, lineHeight: Float = MarkdownReadingMetrics.BodyLineHeight): TextStyle =
+    LocalReadingMetrics.current?.style(style, lineHeight) ?: style
 
 @Composable
 fun MarkdownResult(content: String, listState: LazyListState, streaming: Boolean,
-                   modifier: Modifier = Modifier, header: (@Composable () -> Unit)? = null,
-                   fontSizePx: Int = 24) {
-    CompositionLocalProvider(LocalMarkdownFontScale provides fontSizePx / 24f) {
+                   fontSizePx: Int, modifier: Modifier = Modifier, header: (@Composable () -> Unit)? = null) {
+    val scale = fontSizePx / 24f
+    val bodySize = MaterialTheme.typography.bodyMedium.fontSize * scale
+    val bodyEm = with(LocalDensity.current) { bodySize.toDp() }
+    val metrics = remember(scale, bodyEm) { MarkdownReadingMetrics(scale, bodyEm) }
+    CompositionLocalProvider(LocalReadingMetrics provides metrics) {
         if (streaming) {
             val chunks = remember(content) { MarkdownDocument.streamingChunks(content) }
             LazyColumn(modifier = modifier.fillMaxSize(), state = listState,
@@ -119,7 +139,7 @@ fun MarkdownResult(content: String, listState: LazyListState, streaming: Boolean
             }
             LazyColumn(modifier = modifier.fillMaxSize(), state = listState,
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                verticalArrangement = Arrangement.spacedBy(metrics.paragraphGap)) {
                 if (header != null) item { header() }
                 if (blocks == null) item { Text(content, style = markdownStyle(MaterialTheme.typography.bodyMedium)) }
                 else items(blocks) { MarkdownBlock(it) }
@@ -149,13 +169,14 @@ private fun MarkdownBlock(node: Node) {
             4 -> MaterialTheme.typography.titleMedium
             5 -> MaterialTheme.typography.titleSmall
             else -> MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Bold)
-        })
+        }, lineHeight = MarkdownReadingMetrics.HeadingLineHeight)
         is Paragraph -> InlineMarkdown(node, MaterialTheme.typography.bodyMedium)
         is FencedCodeBlock -> CodeBlock(node.literal)
         is IndentedCodeBlock -> CodeBlock(node.literal)
         is BlockQuote -> Surface(color = MaterialTheme.colorScheme.surfaceVariant,
             shape = MaterialTheme.shapes.small) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Column(Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(LocalReadingMetrics.current?.paragraphGap ?: 6.dp)) {
                 MarkdownDocument.children(node).forEach { MarkdownBlock(it) }
             }
         }
@@ -170,13 +191,14 @@ private fun MarkdownBlock(node: Node) {
 
 @Composable
 private fun MarkdownList(node: Node, ordered: Boolean) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(LocalReadingMetrics.current?.listItemGap ?: 6.dp)) {
         MarkdownDocument.children(node).filterIsInstance<ListItem>().forEachIndexed { index, item ->
             Row(Modifier.fillMaxWidth()) {
                 Text(if (ordered) "${MarkdownDocument.orderedNumber(node as OrderedList, index)}."
                     else "•", modifier = Modifier.width(28.dp),
                     style = markdownStyle(MaterialTheme.typography.bodyMedium))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(LocalReadingMetrics.current?.paragraphGap ?: 4.dp)) {
                     MarkdownDocument.children(item).forEach { MarkdownBlock(it) }
                 }
             }
@@ -188,7 +210,8 @@ private fun MarkdownList(node: Node, ordered: Boolean) {
 private fun CodeBlock(value: String) {
     Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
         Text(value.trimEnd('\n'), modifier = Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
-            style = markdownStyle(MaterialTheme.typography.bodySmall), fontFamily = FontFamily.Monospace)
+            style = markdownStyle(MaterialTheme.typography.bodySmall, MarkdownReadingMetrics.CodeAndTableLineHeight),
+            fontFamily = FontFamily.Monospace)
     }
 }
 
@@ -206,7 +229,7 @@ private fun MarkdownTable(node: TableBlock) {
                     InlineMarkdown(cell, MaterialTheme.typography.bodySmall.copy(
                         fontWeight = if (rowIndex == 0) FontWeight.Bold else FontWeight.Normal),
                         Modifier.width(170.dp).border(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                            .padding(8.dp))
+                            .padding(8.dp), lineHeight = MarkdownReadingMetrics.CodeAndTableLineHeight)
                 }
             }
             HorizontalDivider()
@@ -215,7 +238,8 @@ private fun MarkdownTable(node: TableBlock) {
 }
 
 @Composable
-private fun InlineMarkdown(node: Node, style: TextStyle, modifier: Modifier = Modifier) {
+private fun InlineMarkdown(node: Node, style: TextStyle, modifier: Modifier = Modifier,
+                           lineHeight: Float = MarkdownReadingMetrics.BodyLineHeight) {
     val uriHandler = LocalUriHandler.current
     val linkColor = MaterialTheme.colorScheme.primary
     val codeBackground = MaterialTheme.colorScheme.surfaceVariant
@@ -223,7 +247,7 @@ private fun InlineMarkdown(node: Node, style: TextStyle, modifier: Modifier = Mo
         annotatedInline(node, linkColor, codeBackground)
     }
     ClickableText(text = text, modifier = modifier,
-        style = markdownStyle(style).copy(color = MaterialTheme.colorScheme.onSurface)) {
+        style = markdownStyle(style, lineHeight).copy(color = MaterialTheme.colorScheme.onSurface)) {
         text.getStringAnnotations("url", it, it).firstOrNull()?.item?.let { url ->
             try { uriHandler.openUri(url) } catch (_: Exception) { /* No suitable app for this link. */ }
         }

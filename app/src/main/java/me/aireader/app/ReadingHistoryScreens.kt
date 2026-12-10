@@ -126,7 +126,7 @@ fun ReadingHistoryDetailScreen(state: ReadingHistoryState, model: ReadingHistory
         Box(modifier.padding(16.dp)) { UiText(state.message ?: "找不到这条阅读历史。") }
         return
     }
-    MarkdownResult(record.markdownResult, scrollState, streaming = false, modifier = modifier,
+    MarkdownResult(record.markdownResult, scrollState, streaming = false, fontSizePx = fontSizePx, modifier = modifier,
         header = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         TextButton(onClick = onBack) { UiText("← 返回阅读历史") }
         androidx.compose.material3.Text(record.title, style = MaterialTheme.typography.titleLarge, maxLines = 2,
