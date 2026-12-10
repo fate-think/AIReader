@@ -34,13 +34,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.boundsInRoot
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,7 +69,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
-import kotlin.math.ceil
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     var foreground by mutableStateOf(false)
@@ -262,8 +261,6 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     var previewOpen by rememberSaveable { mutableStateOf(false) }
     var markdownFullscreen by rememberSaveable { mutableStateOf(false) }
     val readerScroll = rememberScrollState()
-    var readerViewportTopPx by remember { mutableFloatStateOf(0f) }
-    var readerViewportBottomPx by remember { mutableFloatStateOf(0f) }
     var htmlPreview by remember { mutableStateOf<String?>(null) }
     var historyPreviewMarkdown by remember { mutableStateOf<String?>(null) }
     var historyPreviewHtml by remember { mutableStateOf<String?>(null) }
@@ -545,13 +542,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
             }
         } }
     ) { padding ->
-        val modifier = Modifier.fillMaxSize().padding(padding)
-            .onGloballyPositioned {
-                val bounds = it.boundsInRoot()
-                readerViewportTopPx = bounds.top
-                readerViewportBottomPx = bounds.bottom
-            }
-            .verticalScroll(readerScroll).padding(16.dp)
+        val pageViewport = Modifier.fillMaxSize().padding(padding)
+        val modifier = pageViewport.verticalScroll(readerScroll).padding(16.dp)
         val nestedModifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)
         when {
             !state.loaded && page != BottomTab.READING.index -> Box(modifier) { CircularProgressIndicator() }
@@ -647,27 +639,29 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     }
                 },
                 modifier = modifier)
-            page == BottomTab.READING.index -> ReaderPage(state, model, previewTheme,
-                onHtmlPreview = { htmlPreview = it; previewOpen = true },
-                onArticleChat = { chatModel.openArticle(model.articleWorkItemId(), state.article) },
-                onNewChat = chatModel::openNormal,
-                onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
-                onContextHistory = chatModel::openContextHistory,
-                onModeSelected = {
-                    if (page == BottomTab.READING.index) {
-                        promptActionScope.launch {
-                            snackbarHostState.currentSnackbarData?.dismiss()
-                            withFrameNanos { }
-                            withTimeoutOrNull(2500L) {
-                                snackbarHostState.showSnackbar("安静点，要开始读书啦",
-                                    duration = SnackbarDuration.Indefinite)
+            page == BottomTab.READING.index -> Column(pageViewport.testTag("readerViewport")
+                .verticalScroll(readerScroll)) {
+                ReaderPage(state, model, previewTheme,
+                    onHtmlPreview = { htmlPreview = it; previewOpen = true },
+                    onArticleChat = { chatModel.openArticle(model.articleWorkItemId(), state.article) },
+                    onNewChat = chatModel::openNormal,
+                    onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
+                    onContextHistory = chatModel::openContextHistory,
+                    onModeSelected = {
+                        if (page == BottomTab.READING.index) {
+                            promptActionScope.launch {
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                withFrameNanos { }
+                                withTimeoutOrNull(2500L) {
+                                    snackbarHostState.showSnackbar("安静点，要开始读书啦",
+                                        duration = SnackbarDuration.Indefinite)
+                                }
                             }
                         }
-                    }
-                },
-                onFullscreen = { markdownFullscreen = true }, readerScroll = readerScroll,
-                viewportTopPx = readerViewportTopPx, viewportBottomPx = readerViewportBottomPx,
-                modifier = modifier)
+                    },
+                    onFullscreen = { markdownFullscreen = true }, readerScroll = readerScroll,
+                    modifier = Modifier.fillMaxWidth())
+            }
             page == BottomTab.PROMPTS.index -> ModesPage(state, category = promptCategory,
                 onCategoryChange = { promptCategory = it },
                 customScroll = customPromptScroll, builtInScroll = builtInPromptScroll,
@@ -706,7 +700,6 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
                        onModeSelected: () -> Unit,
                        onFullscreen: () -> Unit, readerScroll: androidx.compose.foundation.ScrollState,
-                       viewportTopPx: Float, viewportBottomPx: Float,
                        modifier: Modifier) {
     var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
     var showPreprocessSettings by remember { mutableStateOf(false) }
@@ -733,63 +726,38 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     val scope = rememberCoroutineScope()
     val density = androidx.compose.ui.platform.LocalDensity.current
     var articleField by remember { mutableStateOf(TextFieldValue(state.article)) }
-    var articleBounds by remember { mutableStateOf<Rect?>(null) }
-    var startButtonBounds by remember { mutableStateOf<Rect?>(null) }
-    var articleLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    var articleLayoutVersion by remember { mutableIntStateOf(0) }
+    var contentCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var fieldBottom by remember { mutableIntStateOf(0) }
+    var buttonBottom by remember { mutableIntStateOf(0) }
     val articleInteraction = remember { MutableInteractionSource() }
-    var articleEditVersion by remember { mutableIntStateOf(0) }
-    var lastCorrectedEditVersion by remember { mutableIntStateOf(0) }
-    var articleFocused by remember { mutableStateOf(false) }
+    var editNumber by remember { mutableIntStateOf(0) }
+    val articleFocused by articleInteraction.collectIsFocusedAsState()
     val readerDragging by readerScroll.interactionSource.collectIsDraggedAsState()
-    var lastCorrectedViewportTopPx by remember { mutableFloatStateOf(0f) }
-    var lastCorrectedViewportBottomPx by remember { mutableFloatStateOf(0f) }
     LaunchedEffect(state.article) {
         if (articleField.text != state.article) {
-            articleEditVersion = 0
-            lastCorrectedEditVersion = 0
-            articleField = TextFieldValue(state.article,
-                selection = TextRange(state.article.length))
+            articleField = TextFieldValue(state.article, selection = TextRange(state.article.length))
         }
     }
-    LaunchedEffect(articleEditVersion, articleLayout, articleLayoutVersion,
-        articleBounds, startButtonBounds, viewportTopPx, viewportBottomPx, articleFocused) {
-        val needsCheck = articleEditVersion != lastCorrectedEditVersion ||
-            (articleFocused && (viewportTopPx != lastCorrectedViewportTopPx ||
-                viewportBottomPx != lastCorrectedViewportBottomPx))
-        if (!needsCheck || readerDragging || viewportBottomPx <= viewportTopPx) return@LaunchedEffect
-        val bounds = articleBounds ?: return@LaunchedEffect
-        val buttonBounds = startButtonBounds ?: return@LaunchedEffect
-        val layout = articleLayout ?: return@LaunchedEffect
-        if (articleLayoutVersion != articleEditVersion ||
-            layout.layoutInput.text.length != articleField.text.length) return@LaunchedEffect
-        val margin = with(density) { 16.dp.toPx() }
-        val caret = layout.getCursorRect(articleField.selection.end.coerceIn(0, articleField.text.length))
-        // The text editor scrolls its own content to the caret. Clamp its layout coordinate
-        // to the visible TextField viewport before scrolling only the outer reading page.
-        val textTop = bounds.top + with(density) { 16.dp.toPx() }
-        val caretTop = (textTop + caret.top).coerceIn(bounds.top, bounds.bottom)
-        val scrollDelta = when {
-            // A user may have scrolled past the editor before pasting again.
-            bounds.bottom < viewportTopPx + margin ->
-                -ceil(viewportTopPx + margin - bounds.bottom).toInt()
-            else -> {
-                val required = buttonBounds.bottom + margin - viewportBottomPx
-                // On cramped screens keep the caret above the toolbar even if the button
-                // cannot fit in the same visible area.
-                val allowed = (caretTop - viewportTopPx - margin).coerceAtLeast(0f)
-                ceil(required.coerceAtLeast(0f).coerceAtMost(allowed)).toInt()
-            }
-        }
-        val target = (readerScroll.value + scrollDelta).coerceIn(0, readerScroll.maxValue)
-        if (target != readerScroll.value) {
-            readerScroll.scrollTo(target)
-            // The positioned bounds change after scrolling; check them again before finishing.
+    // These edges are measured inside the scrolling content, including off-screen children.
+    // Dragging changes the scroll offset, never the edges or the effect keys.
+    val viewportHeight = readerScroll.viewportSize
+    LaunchedEffect(editNumber, articleFocused, viewportHeight, fieldBottom, buttonBottom) {
+        if (!articleFocused || viewportHeight <= 0 || fieldBottom <= 0 || buttonBottom <= fieldBottom)
             return@LaunchedEffect
-        }
-        lastCorrectedEditVersion = articleEditVersion
-        lastCorrectedViewportTopPx = viewportTopPx
-        lastCorrectedViewportBottomPx = viewportBottomPx
+        withFrameNanos { }
+        if (readerDragging) return@LaunchedEffect
+        // Let the text field finish bringing its cursor into view before moving the page.
+        snapshotFlow { readerDragging || !readerScroll.isScrollInProgress }.first { it }
+        if (readerDragging) return@LaunchedEffect
+        val margin = with(density) { 16.dp.roundToPx() }
+        // Keep a strip of the editor visible above the button. If even this group
+        // cannot fit, leave positioning to the focused editor.
+        val firstOffset = buttonBottom + margin - viewportHeight
+        val lastOffset = fieldBottom - margin
+        if (firstOffset > lastOffset) return@LaunchedEffect
+        val target = readerScroll.value.coerceIn(firstOffset, lastOffset)
+            .coerceIn(0, readerScroll.maxValue)
+        if (target != readerScroll.value) readerScroll.scrollTo(target)
     }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) {
         model.completeMarkdownExport(it)
@@ -830,7 +798,8 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     var finalPreview by remember { mutableStateOf<FinalRequestPreview?>(null) }
     val currentMode = state.modes.firstOrNull { it.id == state.selectedModeId }
     val currentApi = state.apiProfiles.firstOrNull { it.id == state.selectedApiProfileId }
-    Column(modifier, verticalArrangement = Arrangement.spacedBy(20.dp)) {
+    Column(modifier.onGloballyPositioned { contentCoordinates = it }.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -862,7 +831,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 val textChanged = updated.text !== articleField.text
                 articleField = updated
                 if (textChanged) {
-                    articleEditVersion++
+                    editNumber++
                     model.setArticle(updated.text)
                 }
             },
@@ -870,13 +839,13 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             interactionSource = articleInteraction,
-            onTextLayout = {
-                articleLayout = it
-                articleLayoutVersion = articleEditVersion
-            },
             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp)
-                .onFocusChanged { articleFocused = it.isFocused }
-                .onGloballyPositioned { articleBounds = it.boundsInRoot() },
+                .testTag("readerArticle")
+                .onGloballyPositioned { field ->
+                    contentCoordinates?.let { content ->
+                        fieldBottom = content.localPositionOf(field, Offset(0f, field.size.height.toFloat())).y.roundToInt()
+                    }
+                },
             decorationBox = { inner -> OutlinedTextFieldDefaults.DecorationBox(
                 value = articleField.text, innerTextField = inner,
                 enabled = true, singleLine = false,
@@ -886,7 +855,11 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             ) })
         Button(onClick = { if (active) model.stopReading() else requestReading() },
             enabled = active || state.article.isNotBlank(),
-            modifier = Modifier.fillMaxWidth().onGloballyPositioned { startButtonBounds = it.boundsInRoot() }) {
+            modifier = Modifier.fillMaxWidth().testTag("readerAction").onGloballyPositioned { button ->
+                contentCoordinates?.let { content ->
+                    buttonBottom = content.localPositionOf(button, Offset(0f, button.size.height.toFloat())).y.roundToInt()
+                }
+            }) {
             UiText(if (state.status == ReadingStatus.WaitingForRetry) "取消重试" else if (active) "停止生成" else "开始阅读")
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
