@@ -13,8 +13,8 @@ android {
         applicationId = "me.aireader.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 35
-        versionName = "2.6.9"
+        versionCode = 46
+        versionName = "2.8.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

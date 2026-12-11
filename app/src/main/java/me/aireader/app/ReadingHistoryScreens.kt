@@ -33,7 +33,8 @@ private fun historyTime(timestamp: Long): String {
 
 @Composable
 fun ReadingHistoryListScreen(state: ReadingHistoryState, model: ReadingHistoryViewModel,
-                             onOpen: (String) -> Unit, modifier: Modifier = Modifier) {
+                             onOpen: (String) -> Unit, onSuccessNotice: (String) -> Unit,
+                             modifier: Modifier = Modifier) {
     var selected by remember { mutableStateOf(setOf<String>()) }
     var confirmBatch by remember { mutableStateOf(false) }
     var confirmClearAll by remember { mutableStateOf(false) }
@@ -82,7 +83,12 @@ fun ReadingHistoryListScreen(state: ReadingHistoryState, model: ReadingHistoryVi
         title = { UiText("删除选中的 ${visibleSelected.size} 条历史？") },
         text = { UiText("删除后无法恢复。不会影响提示词、API 配置和其他阅读记录。") },
         confirmButton = { TextButton(onClick = {
-            model.deleteMany(visibleSelected) { success -> if (success) selected -= visibleSelected }
+            model.deleteMany(visibleSelected) { success ->
+                if (success) {
+                    selected -= visibleSelected
+                    onSuccessNotice("已删除")
+                }
+            }
             confirmBatch = false
         }) { UiText("删除") } },
         dismissButton = { TextButton(onClick = { confirmBatch = false }) { UiText("取消") } })
@@ -90,7 +96,12 @@ fun ReadingHistoryListScreen(state: ReadingHistoryState, model: ReadingHistoryVi
         title = { UiText("确定清空全部阅读历史？") },
         text = { UiText("将删除数据库中的所有阅读报告及保存的文章原文，无法恢复。") },
         confirmButton = { TextButton(onClick = {
-            model.clearAll { success -> if (success) selected = emptySet() }
+            model.clearAll { success ->
+                if (success) {
+                    selected = emptySet()
+                    onSuccessNotice("清空完成")
+                }
+            }
             confirmClearAll = false
         }) { UiText("清空全部") } },
         dismissButton = { TextButton(onClick = { confirmClearAll = false }) { UiText("取消") } })
@@ -99,7 +110,7 @@ fun ReadingHistoryListScreen(state: ReadingHistoryState, model: ReadingHistoryVi
 @Composable
 fun ReadingHistoryDetailScreen(state: ReadingHistoryState, model: ReadingHistoryViewModel,
                                onBack: () -> Unit, onPreviewHtml: (String) -> Unit,
-                               fontSizePx: Int, modifier: Modifier = Modifier) {
+                               fontSizePx: Int, onSuccessNotice: (String) -> Unit, modifier: Modifier = Modifier) {
     val record = state.detail
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -205,7 +216,12 @@ fun ReadingHistoryDetailScreen(state: ReadingHistoryState, model: ReadingHistory
         title = { UiText("删除这条阅读历史？") },
         text = { UiText("将删除报告及保存的文章原文，无法恢复。") },
         confirmButton = { TextButton(onClick = {
-            model.delete(record.id) { success -> if (success) onBack() }
+            model.delete(record.id) { success ->
+                if (success) {
+                    onBack()
+                    onSuccessNotice("已删除")
+                }
+            }
             confirmDelete = false
         }) { UiText("删除") } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { UiText("取消") } })

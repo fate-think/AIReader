@@ -346,5 +346,6 @@ internal fun uiStringId(source: String): Int? = when (source) {
     "已保存" -> R.string.ui_345
     "已删除" -> R.string.ui_346
     "已恢复默认" -> R.string.ui_347
+    "清空完成" -> R.string.history_clear_completed
     else -> null
 }

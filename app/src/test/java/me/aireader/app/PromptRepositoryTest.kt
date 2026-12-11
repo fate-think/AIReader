@@ -50,7 +50,7 @@ class PromptRepositoryTest {
     @Test fun allBuiltInsLoadWithExactAssetContents() = runBlocking { withStore { repo, _ ->
         repo.migrateIfNeeded()
         val catalog = repo.catalogs.first()
-        assertEquals(80, catalog.modes.size)
+        assertEquals(86, catalog.modes.size)
         assertEquals(PromptRepository.builtIns.map { it.first }, catalog.modes.map { it.id })
         PromptRepository.builtIns.forEach { (id, filename) ->
             val mode = catalog.modes.single { it.id == id }
@@ -140,8 +140,8 @@ class PromptRepositoryTest {
             AdvancedPromptRegistry.groupOf("builtin.full_analysis.v2"))
         assertEquals(PromptGroup.COMMON,
             AdvancedPromptRegistry.groupOf("builtin.keypoints.v1"))
-        assertEquals(68, entries.size)
-        assertEquals(68, entries.map { it.id }.toSet().size)
+        assertEquals(74, entries.size)
+        assertEquals(74, entries.map { it.id }.toSet().size)
         assertEquals(8, entries.count { it.group == PromptGroup.ARGUMENT })
         PromptGroup.entries.drop(3).forEach { group ->
             assertEquals(10, entries.count { it.group == group })
@@ -229,7 +229,7 @@ class PromptRepositoryTest {
     @Test fun builtInModeCannotBeDeleted() = runBlocking { withStore { repo, _ ->
         repo.migrateIfNeeded()
         assertTrue(runCatching { repo.delete(PromptRepository.FIRST_BUILT_IN_ID) }.isFailure)
-        assertEquals(80, repo.catalogs.first().modes.size)
+        assertEquals(86, repo.catalogs.first().modes.size)
     } }
 
     @Test fun fiveCustomModesHaveDistinctIdsAndCreationOrder() = runBlocking { withStore { repo, _ ->

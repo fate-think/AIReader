@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.UUID
 
 data class ReadingMode(
@@ -32,17 +33,43 @@ class PromptRepository(
         val builtIns = listOf(
             FIRST_BUILT_IN_ID to "信息点提取V1.md",
             "builtin.keypoints.v2" to "信息点提取V2.md",
+            "builtin.keypoints.v3" to "信息点提取V3.md",
             "builtin.full_analysis.v1" to "全文分析总结V1.md",
             "builtin.full_analysis.v2" to "全文分析总结V2.md",
             "builtin.info_rescue.v1" to "信息抢救.md",
             "builtin.external_keypoints.v1" to "外接-信息点提取V1.md",
             "builtin.external_keypoints.v2" to "外接-信息点提取V2.md",
-            "builtin.extract_rescue_concise.v1" to "信息提取-信息抢救-简洁版.md",
+            "builtin.external_keypoints.v3" to "外接-信息点提取V3.md",
             "builtin.extract_without_loss.v1" to "信息提取-删除后不会损失信息.md",
             "builtin.extract_novel_recommendation.v1" to "信息提取-小说-推荐.md",
-            "builtin.extract_future_reader_questions.v1" to "信息提取-未来读者提问.md",
-            "builtin.external_extract_rescue_concise.v1" to "外接-信息提取-信息抢救-简洁版.md"
+            "builtin.extract_future_reader_questions.v1" to "信息提取-未来读者提问.md"
         ) + AdvancedPromptRegistry.entries.map { it.id to it.assetName }
+
+        private val retiredBuiltInIds = setOf(
+            "builtin.extract_rescue_concise.v1",
+            "builtin.external_extract_rescue_concise.v1"
+        )
+
+        // Basic defaults used to be persisted verbatim, even without user edits.
+        private val previousDefaultHashes = mapOf(
+            FIRST_BUILT_IN_ID to setOf(
+                "0c7448b5f20ed2c726f2d79be2124fe108ddb9c7b7a447569fbac3c165f30a2b",
+                "129211edde31176329368be7db4c0b19e4167a65c3c561aba8f4907c67bdfc9b",
+                "28e830e0a95442ee88f405663e401c240410008674df2c9dd7ca2a30c1ab98ed",
+                "80ce12ae0be8092a5d188e088db24095a1a5a653e5bce00adaec286bd7f8bb22",
+            ),
+            "builtin.keypoints.v2" to setOf(
+                "0c7448b5f20ed2c726f2d79be2124fe108ddb9c7b7a447569fbac3c165f30a2b",
+                "28e830e0a95442ee88f405663e401c240410008674df2c9dd7ca2a30c1ab98ed",
+                "cc7abaf07fd0460ad11c321da12d1a76c38fc601353b715edf0af9907de12102",
+            ),
+            "builtin.external_keypoints.v1" to setOf(
+                "09c25fb4e1e931f70035d39846fe316b6f59eacfefeb81753cddd6afff305efc",
+            ),
+            "builtin.external_keypoints.v2" to setOf(
+                "c0b700a05cd09e94f3c6b0d0ee8da10df3a0b20707beccf1545ed7bb686c7058",
+            ),
+        )
     }
 
     private val catalogKey = stringPreferencesKey("prompt_catalog_v2")
@@ -148,22 +175,33 @@ class PromptRepository(
         val byId = saved.modes.associateBy { it.id }
         require(byId.size == saved.modes.size) { "Duplicate reading mode ID" }
         val defaults = builtIns.mapIndexedNotNull { index, (id, asset) ->
-            byId[id]?.copy(builtIn = true, assetName = asset, createdOrder = index.toLong())
+            byId[id]?.let { mode ->
+                val oldHashes = previousDefaultHashes[id]
+                val prompt = if (mode.builtIn && oldHashes != null && promptHash(mode.prompt) in oldHashes)
+                    defaultText(asset) ?: mode.prompt else mode.prompt
+                mode.copy(prompt = prompt, builtIn = true, assetName = asset, createdOrder = index.toLong())
+            }
                 ?: defaultText(asset)?.let { ReadingMode(id, asset.substringAfterLast('/').removeSuffix(".md"),
                     it, true, asset, index.toLong()) }
         }
-        val custom = saved.modes.filter { mode -> builtIns.none { it.first == mode.id } }
+        val custom = saved.modes.filter { mode ->
+            !(mode.builtIn && mode.id in retiredBuiltInIds) && builtIns.none { it.first == mode.id }
+        }
             .map { it.copy(builtIn = false, assetName = null) }
             .sortedBy { it.createdOrder }
         val modes = defaults + custom
         synchronized(defaultCache) {
-            selectionWarning = if (modes.none { it.id == saved.selectedModeId })
+            selectionWarning = if (saved.selectedModeId !in retiredBuiltInIds &&
+                modes.none { it.id == saved.selectedModeId })
                 "当前选择不存在：${saved.selectedModeId}" else null
         }
         val selected = saved.selectedModeId.takeIf { id -> modes.any { it.id == id } }
             ?: modes.firstOrNull()?.id ?: FIRST_BUILT_IN_ID
         return PromptCatalog(modes, selected)
     }
+
+    private fun promptHash(prompt: String): String = MessageDigest.getInstance("SHA-256")
+        .digest(prompt.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
     private fun decodeModern(raw: String): PromptCatalog {
         val root = JSONObject(raw)

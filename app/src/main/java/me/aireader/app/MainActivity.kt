@@ -64,6 +64,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -170,12 +171,29 @@ class MainActivity : ComponentActivity() {
 
 private class PromptNotice(val text: String)
 
+private class CapsuleNotice(override val message: String) : SnackbarVisuals {
+    override val actionLabel: String? = null
+    override val withDismissAction = false
+    override val duration = SnackbarDuration.Indefinite
+}
+
 @Composable
 private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 fontRepository: FontRepository, fontSnapshot: FontSnapshot, activity: MainActivity,
                 activeFont: ImportedFont?) {
     val snackbarHostState = remember { SnackbarHostState() }
     val promptActionScope = rememberCoroutineScope()
+    var capsuleJob by remember { mutableStateOf<Job?>(null) }
+    fun showCapsuleNotice(message: String) {
+        capsuleJob?.cancel()
+        capsuleJob = promptActionScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            withFrameNanos { }
+            withTimeoutOrNull(2500L) {
+                snackbarHostState.showSnackbar(CapsuleNotice(message))
+            }
+        }
+    }
     val uiContext = LocalContext.current
     val quickReadSettings = remember { QuickReadSettings(activity.applicationContext) }
     val quickReadPreference by produceState<QuickReadPreference?>(null, quickReadSettings) {
@@ -481,18 +499,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         snackbarHost = { SnackbarHost(snackbarHostState,
             modifier = Modifier.padding(bottom = if (page == BottomTab.PROMPTS.index &&
                 !creating && editingId == null) 72.dp else 0.dp)) { data ->
-            if (data.visuals.message == "安静点，要开始读书啦") {
-                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Surface(shape = androidx.compose.foundation.shape.CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        border = androidx.compose.foundation.BorderStroke(1.dp,
-                            MaterialTheme.colorScheme.outlineVariant)) {
-                        UiText(data.visuals.message,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
-                    }
-                }
-            } else Snackbar(data)
+            if (data.visuals is CapsuleNotice) CapsuleNoticeContent(data.visuals.message)
+            else Snackbar(data)
         } },
         topBar = { Surface(
             modifier = Modifier.fillMaxWidth(),
@@ -550,10 +558,11 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
             !state.loaded && page != BottomTab.READING.index -> Box(modifier) { CircularProgressIndicator() }
             page == BottomTab.HISTORY.index && historyId != null -> ReadingHistoryDetailScreen(
                 historyState, historyModel, onBack = { historyId = null },
+                onSuccessNotice = ::showCapsuleNotice,
                 onPreviewHtml = { historyPreviewMarkdown = it },
                 fontSizePx = state.htmlFontSizePx, modifier = Modifier.fillMaxSize().padding(padding))
             page == BottomTab.HISTORY.index -> ReadingHistoryListScreen(historyState, historyModel,
-                onOpen = { historyId = it }, modifier = nestedModifier)
+                onOpen = { historyId = it }, onSuccessNotice = ::showCapsuleNotice, modifier = nestedModifier)
             page == BottomTab.SETTINGS.index -> when (settingsDestination) {
                 SettingsDestination.HOME -> SettingsHomeScreen(
                     onOpen = { settingsDestination = it }, modifier = nestedModifier)
@@ -593,9 +602,11 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     modifier = modifier)
                 SettingsDestination.HISTORY_LIST -> ReadingHistoryListScreen(historyState, historyModel,
                     onOpen = { historyId = it; settingsDestination = SettingsDestination.HISTORY_DETAIL },
+                    onSuccessNotice = ::showCapsuleNotice,
                     modifier = nestedModifier)
                 SettingsDestination.HISTORY_DETAIL -> ReadingHistoryDetailScreen(historyState, historyModel,
                     onBack = goBackSettings, onPreviewHtml = { historyPreviewMarkdown = it },
+                    onSuccessNotice = ::showCapsuleNotice,
                     fontSizePx = state.htmlFontSizePx, modifier = Modifier.fillMaxSize().padding(padding))
                 SettingsDestination.ABOUT -> AboutScreen(modifier)
             }
@@ -649,16 +660,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
                     onContextHistory = chatModel::openContextHistory,
                     onModeSelected = {
-                        if (page == BottomTab.READING.index) {
-                            promptActionScope.launch {
-                                snackbarHostState.currentSnackbarData?.dismiss()
-                                withFrameNanos { }
-                                withTimeoutOrNull(2500L) {
-                                    snackbarHostState.showSnackbar("安静点，要开始读书啦",
-                                        duration = SnackbarDuration.Indefinite)
-                                }
-                            }
-                        }
+                        if (page == BottomTab.READING.index) showCapsuleNotice("安静点，要开始读书啦")
                     },
                     onFullscreen = { markdownFullscreen = true }, readerScroll = readerScroll,
                     modifier = Modifier.fillMaxWidth())
@@ -693,9 +695,25 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
 }
 
 @Composable
+private fun CapsuleNoticeContent(message: String) {
+    Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+        Surface(shape = androidx.compose.foundation.shape.CircleShape,
+            color = MaterialTheme.colorScheme.primaryContainer,
+            border = androidx.compose.foundation.BorderStroke(1.dp,
+                MaterialTheme.colorScheme.outlineVariant)) {
+            UiText(message, color = MaterialTheme.colorScheme.onPrimaryContainer,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
+        }
+    }
+}
+
+@Composable
 private fun ReadingFontSizeButtons(size: Int, onChange: (Int) -> Unit) {
-    OutlinedButton(onClick = { onChange(size - 1) }, enabled = size > 14) { UiText("A−", maxLines = 1) }
-    OutlinedButton(onClick = { onChange(size + 1) }, enabled = size < 36) { UiText("A+", maxLines = 1) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(onClick = { onChange(size - 1) }, enabled = size > 14) { UiText("A−", maxLines = 1) }
+        OutlinedButton(onClick = { onChange(size + 1) }, enabled = size < 36) { UiText("A+", maxLines = 1) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1079,9 +1097,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         }
         if (htmlBusy) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         UiText("阅读字号：${state.htmlFontSizePx}px", style = MaterialTheme.typography.bodySmall)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            ReadingFontSizeButtons(state.htmlFontSizePx, model::setHtmlFontSize)
-        }
+        ReadingFontSizeButtons(state.htmlFontSizePx, model::setHtmlFontSize)
         state.resultActionMessage?.let { UiText(it, style = MaterialTheme.typography.bodySmall) }
         } }
         finalPreview?.let { request ->

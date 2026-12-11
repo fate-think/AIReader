@@ -19,6 +19,12 @@ data class BuiltInPromptSpec(val id: String, val assetName: String, val group: P
 
 object AdvancedPromptRegistry {
     val entries: List<BuiltInPromptSpec> = listOf(
+        BuiltInPromptSpec("builtin.common_analysis.quick_overview", "速览.md", PromptGroup.COMMON_ANALYSIS),
+        BuiltInPromptSpec("builtin.common_analysis.three_layer", "三层递进版.md", PromptGroup.COMMON_ANALYSIS),
+        BuiltInPromptSpec("builtin.common_analysis.three_questions", "极简三问版.md", PromptGroup.COMMON_ANALYSIS),
+        BuiltInPromptSpec("builtin.common_analysis.red_team", "红队批判版.md", PromptGroup.COMMON_ANALYSIS),
+        BuiltInPromptSpec("builtin.common_analysis.socratic_questions", "苏格拉底式提问版.md", PromptGroup.COMMON_ANALYSIS),
+        BuiltInPromptSpec("builtin.common_analysis.cognitive_update_radar", "认知更新雷达.md", PromptGroup.COMMON_ANALYSIS),
         BuiltInPromptSpec("advanced.argument.A1", "advanced/01 论证类〔哲学·学术〕/A1-原版增强型.md", PromptGroup.ARGUMENT),
         BuiltInPromptSpec("advanced.argument.A2", "advanced/01 论证类〔哲学·学术〕/A2-第一性原理型.md", PromptGroup.ARGUMENT),
         BuiltInPromptSpec("advanced.argument.A3", "advanced/01 论证类〔哲学·学术〕/A3-批判性审计型.md", PromptGroup.ARGUMENT),
