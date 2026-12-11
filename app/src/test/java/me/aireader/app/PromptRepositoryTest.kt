@@ -198,15 +198,16 @@ class PromptRepositoryTest {
 
     @Test fun oneMissingAdvancedAssetKeepsExistingPromptsAvailable() = runBlocking {
         withStore { _, store ->
-            val missing = AdvancedPromptRegistry.find("advanced.argument.A3")!!.assetName
+            val missing = requireNotNull(AdvancedPromptRegistry.find("advanced.argument.A3"))
             val repo = PromptRepository(store) { filename ->
-                if (filename == missing) error("missing") else assetFile(filename).readText(Charsets.UTF_8)
+                if (filename == missing.assetName) error("missing") else assetFile(filename).readText(Charsets.UTF_8)
             }
             repo.migrateIfNeeded()
             val catalog = repo.catalogs.first()
-            assertEquals(79, catalog.modes.size)
+            assertEquals(PromptRepository.builtIns.map { it.first }.filterNot { it == missing.id },
+                catalog.modes.map { it.id })
             assertTrue(catalog.modes.any { it.id == PromptRepository.FIRST_BUILT_IN_ID })
-            assertTrue(repo.assetWarnings().contains(missing))
+            assertTrue(repo.assetWarnings().contains(missing.assetName))
             assertEquals(null, store.data.first()[stringPreferencesKey("prompt_catalog_v2")])
         }
     }
@@ -318,9 +319,12 @@ class PromptRepositoryTest {
         assertTrue(store.data.first()[stringPreferencesKey("prompt_catalog_v2")] != null)
     } }
 
-    @Test fun existingCatalogGainsFifthBuiltInWithoutChangingUserData() = runBlocking { withStore { repo, store ->
+    @Test fun originalCatalogGainsInfoRescueWithoutChangingUserData() = runBlocking { withStore { repo, store ->
         val oldModes = JSONArray()
-        PromptRepository.builtIns.take(4).forEachIndexed { index, (id, filename) ->
+        val originalIds = listOf(PromptRepository.FIRST_BUILT_IN_ID, "builtin.keypoints.v2",
+            "builtin.full_analysis.v1", "builtin.full_analysis.v2")
+        originalIds.forEachIndexed { index, id ->
+            val filename = PromptRepository.builtIns.single { it.first == id }.second
             oldModes.put(JSONObject().put("id", id).put("name", filename.removeSuffix(".md"))
                 .put("prompt", if (index == 0) "原有用户修改" else assetFile(filename).readText(Charsets.UTF_8))
                 .put("builtIn", true).put("assetName", filename).put("createdOrder", index))
@@ -334,12 +338,13 @@ class PromptRepositoryTest {
 
         repo.migrateIfNeeded()
         val catalog = repo.catalogs.first()
-        assertEquals(PromptRepository.builtIns.take(5).map { it.first },
-            catalog.modes.take(5).map { it.id })
+        assertEquals(PromptRepository.builtIns.map { it.first },
+            catalog.modes.filter { it.builtIn }.map { it.id })
         assertEquals("existing-custom", catalog.selectedModeId)
         assertEquals("原有用户修改", catalog.modes.first().prompt)
         assertEquals("原有自定义正文", catalog.modes.last().prompt)
-        assertEquals(assetFile("信息抢救.md").readText(Charsets.UTF_8), catalog.modes[4].prompt)
+        assertEquals(assetFile("信息抢救.md").readText(Charsets.UTF_8),
+            catalog.modes.single { it.id == "builtin.info_rescue.v1" }.prompt)
     } }
 
     @Test fun existingCatalogGainsTwoExternalBuiltInsWithoutChangingUserData() = runBlocking {
