@@ -4,10 +4,45 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+
+    <!-- 左侧书页轮廓（蓝色） -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M51,39 C46,36 39,34 32,35 L32,73 C40,72 46,74 51,77 Z" />
+        android:pathData="M50.51,46.11 C45.05,42.77 38.07,41.26 32.91,41.26 Q30.48,41.26 30.48,43.68 L30.48,67.05 Q30.48,69.47 32.91,69.47 C38.67,69.47 45.05,70.99 50.51,74.02"
+        android:strokeColor="#FF2E7FC2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
+
+    <!-- 右侧书页轮廓与中缝（绿色） -->
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M57,39 C62,36 69,34 76,35 L76,73 C68,72 62,74 57,77 Z" />
+        android:pathData="M50.51,46.11 L50.51,74.02 C55.97,70.99 62.34,69.47 68.10,69.47 Q70.53,69.47 70.53,67.05 L70.53,43.68 Q70.53,41.26 68.10,41.26 C62.95,41.26 55.97,42.77 50.51,46.11 Z"
+        android:strokeColor="#FF2E9E4F"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
+
+    <!-- 左侧书页文字线条（深蓝灰） -->
+    <path
+        android:pathData="M35.64,49.75 Q40.49,50.36 45.35,51.57 M35.64,55.82 Q40.49,56.43 45.35,57.64 M35.64,61.89 Q40.49,62.50 45.35,63.71"
+        android:strokeColor="#FF1E2538"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
+
+    <!-- 右侧书页上下文字线条（深蓝灰） -->
+    <path
+        android:pathData="M55.66,51.57 Q60.52,50.36 65.37,49.75 M55.66,63.71 Q60.52,62.50 65.37,61.89"
+        android:strokeColor="#FF1E2538"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
+
+    <!-- 顶部飘出并环绕穿入右侧中段高亮文字的丝带流线（绿色） -->
+    <path
+        android:pathData="M43.83,33.98 C48.38,39.74 55.06,38.53 62.64,36.10 C71.44,33.37 77.81,37.31 77.51,45.20 C77.21,52.48 70.23,55.52 62.04,56.43 Q58.70,56.73 55.66,57.64"
+        android:strokeColor="#FF2E9E4F"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
+
 </vector>

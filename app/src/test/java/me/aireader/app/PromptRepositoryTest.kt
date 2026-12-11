@@ -47,15 +47,15 @@ class PromptRepositoryTest {
         }
     }
 
-    @Test fun sevenBuiltInsLoadWithExactAssetContents() = runBlocking { withStore { repo, _ ->
+    @Test fun allBuiltInsLoadWithExactAssetContents() = runBlocking { withStore { repo, _ ->
         repo.migrateIfNeeded()
         val catalog = repo.catalogs.first()
-        assertEquals(7, catalog.modes.size)
+        assertEquals(86, catalog.modes.size)
         assertEquals(PromptRepository.builtIns.map { it.first }, catalog.modes.map { it.id })
         PromptRepository.builtIns.forEach { (id, filename) ->
             val mode = catalog.modes.single { it.id == id }
             assertTrue(mode.builtIn)
-            assertEquals(filename.removeSuffix(".md"), mode.name)
+            assertEquals(filename.substringAfterLast('/').removeSuffix(".md"), mode.name)
             assertEquals(assetFile(filename).readText(Charsets.UTF_8), mode.prompt)
         }
     } }
@@ -112,10 +112,125 @@ class PromptRepositoryTest {
             restored.modes.single { it.id == id }.prompt)
     } }
 
+    @Test fun fiveNewCommonPromptsUseExistingSelectionAndRestoreFlow() = runBlocking {
+        withStore { repo, _ ->
+            repo.migrateIfNeeded()
+            val added = PromptRepository.builtIns.drop(7).take(5)
+            assertEquals(5, added.size)
+            assertTrue(added.all { AdvancedPromptRegistry.groupOf(it.first) == PromptGroup.COMMON })
+            val id = added.first().first
+            repo.select(id)
+            repo.save(id, "自定义名称", "# 修改后的完整正文\n第二行  \n")
+            val edited = repo.catalogs.first()
+            assertEquals(id, edited.selectedModeId)
+            assertEquals("自定义名称", edited.modes.single { it.id == id }.name)
+            assertEquals("# 修改后的完整正文\n第二行  \n", edited.modes.single { it.id == id }.prompt)
+            val restored = repo.restoreDefault(id).modes.single { it.id == id }
+            assertEquals(added.first().second.removeSuffix(".md"), restored.name)
+            assertEquals(assetFile(added.first().second).readText(Charsets.UTF_8), restored.prompt)
+        }
+    }
+
+    @Test fun advancedRegistryHasCorrectCountsAndStableOrder() {
+        val entries = AdvancedPromptRegistry.entries
+        assertEquals(9, PromptGroup.entries.size)
+        assertEquals(PromptGroup.COMMON_ANALYSIS,
+            AdvancedPromptRegistry.groupOf("builtin.full_analysis.v1"))
+        assertEquals(PromptGroup.COMMON_ANALYSIS,
+            AdvancedPromptRegistry.groupOf("builtin.full_analysis.v2"))
+        assertEquals(PromptGroup.COMMON,
+            AdvancedPromptRegistry.groupOf("builtin.keypoints.v1"))
+        assertEquals(74, entries.size)
+        assertEquals(74, entries.map { it.id }.toSet().size)
+        assertEquals(8, entries.count { it.group == PromptGroup.ARGUMENT })
+        PromptGroup.entries.drop(3).forEach { group ->
+            assertEquals(10, entries.count { it.group == group })
+        }
+        assertEquals("advanced.narrative.N2", entries.filter { it.group == PromptGroup.NARRATIVE }[1].id)
+        assertEquals("advanced.narrative.N10", entries.filter { it.group == PromptGroup.NARRATIVE }.last().id)
+    }
+
+    @Test fun advancedDefaultsAreReadFromAssetsWithoutPersistingAllBodies() = runBlocking {
+        withStore { repo, store ->
+            repo.migrateIfNeeded()
+            val raw = store.data.first()[stringPreferencesKey("prompt_catalog_v2")]!!
+            assertEquals(12, JSONObject(raw).getJSONArray("modes").length())
+            val spec = AdvancedPromptRegistry.entries.first { it.id == "advanced.argument.A3" }
+            val mode = repo.catalogs.first().modes.single { it.id == spec.id }
+            assertEquals(assetFile(spec.assetName).readText(Charsets.UTF_8), mode.prompt)
+        }
+    }
+
+    @Test fun advancedNameAndPromptCanBeEditedAndRestoredWithoutChangingId() = runBlocking {
+        withStore { repo, _ ->
+            val id = "advanced.argument.A3"
+            repo.migrateIfNeeded()
+            repo.select(id)
+            repo.save(id, "我的批判性分析", "# 用户修改\n完整正文  \n")
+            val edited = repo.catalogs.first()
+            assertEquals(id, edited.selectedModeId)
+            assertEquals("我的批判性分析", edited.modes.single { it.id == id }.name)
+            assertEquals("# 用户修改\n完整正文  \n", edited.modes.single { it.id == id }.prompt)
+            assertEquals(PromptGroup.ARGUMENT, AdvancedPromptRegistry.groupOf(id))
+            val restored = repo.restoreDefault(id).modes.single { it.id == id }
+            assertEquals("A3-批判性审计型", restored.name)
+            assertEquals(assetFile(AdvancedPromptRegistry.find(id)!!.assetName).readText(Charsets.UTF_8),
+                restored.prompt)
+        }
+    }
+
+    @Test fun nameOnlyOverrideKeepsNewApkDefaultBody() = runBlocking { withStore { repo, store ->
+        val id = "advanced.argument.A3"
+        repo.migrateIfNeeded()
+        val original = repo.catalogs.first().modes.single { it.id == id }
+        repo.save(id, "用户改名", original.prompt)
+        repo.select(id)
+        val newerApk = PromptRepository(store) { filename ->
+            if (filename == AdvancedPromptRegistry.find(id)!!.assetName) "新版 APK 正文"
+            else assetFile(filename).readText(Charsets.UTF_8)
+        }
+        val catalog = newerApk.catalogs.first()
+        val reopened = catalog.modes.single { it.id == id }
+        assertEquals(id, catalog.selectedModeId)
+        assertEquals("用户改名", reopened.name)
+        assertEquals("新版 APK 正文", reopened.prompt)
+    } }
+
+    @Test fun oneMissingAdvancedAssetKeepsExistingPromptsAvailable() = runBlocking {
+        withStore { _, store ->
+            val missing = requireNotNull(AdvancedPromptRegistry.find("advanced.argument.A3"))
+            val repo = PromptRepository(store) { filename ->
+                if (filename == missing.assetName) error("missing") else assetFile(filename).readText(Charsets.UTF_8)
+            }
+            repo.migrateIfNeeded()
+            val catalog = repo.catalogs.first()
+            assertEquals(PromptRepository.builtIns.map { it.first }.filterNot { it == missing.id },
+                catalog.modes.map { it.id })
+            assertTrue(catalog.modes.any { it.id == PromptRepository.FIRST_BUILT_IN_ID })
+            assertTrue(repo.assetWarnings().contains(missing.assetName))
+            assertEquals(null, store.data.first()[stringPreferencesKey("prompt_catalog_v2")])
+        }
+    }
+
+    @Test fun unavailableSavedSelectionWarnsAndCanBeReplacedExplicitly() = runBlocking {
+        withStore { repo, store ->
+            val raw = JSONObject().put("schemaVersion", 2)
+                .put("selectedModeId", "advanced.removed.X1").put("modes", JSONArray()).toString()
+            store.edit { it[stringPreferencesKey("prompt_catalog_v2")] = raw }
+            repo.migrateIfNeeded()
+            assertEquals(raw, store.data.first()[stringPreferencesKey("prompt_catalog_v2")])
+            assertEquals(PromptRepository.FIRST_BUILT_IN_ID, repo.catalogs.first().selectedModeId)
+            assertTrue(repo.assetWarnings().any { it.contains("当前选择不存在") })
+            repo.select("advanced.argument.A3")
+            assertEquals("advanced.argument.A3", repo.catalogs.first().selectedModeId)
+            assertTrue(repo.assetWarnings().isEmpty())
+        }
+    }
+
     @Test fun builtInModeCannotBeDeleted() = runBlocking { withStore { repo, _ ->
         repo.migrateIfNeeded()
         assertTrue(runCatching { repo.delete(PromptRepository.FIRST_BUILT_IN_ID) }.isFailure)
-        assertEquals(7, repo.catalogs.first().modes.size)
+        assertEquals(86, repo.catalogs.first().modes.size)
     } }
 
     @Test fun fiveCustomModesHaveDistinctIdsAndCreationOrder() = runBlocking { withStore { repo, _ ->
@@ -204,9 +319,12 @@ class PromptRepositoryTest {
         assertTrue(store.data.first()[stringPreferencesKey("prompt_catalog_v2")] != null)
     } }
 
-    @Test fun existingCatalogGainsFifthBuiltInWithoutChangingUserData() = runBlocking { withStore { repo, store ->
+    @Test fun originalCatalogGainsInfoRescueWithoutChangingUserData() = runBlocking { withStore { repo, store ->
         val oldModes = JSONArray()
-        PromptRepository.builtIns.take(4).forEachIndexed { index, (id, filename) ->
+        val originalIds = listOf(PromptRepository.FIRST_BUILT_IN_ID, "builtin.keypoints.v2",
+            "builtin.full_analysis.v1", "builtin.full_analysis.v2")
+        originalIds.forEachIndexed { index, id ->
+            val filename = PromptRepository.builtIns.single { it.first == id }.second
             oldModes.put(JSONObject().put("id", id).put("name", filename.removeSuffix(".md"))
                 .put("prompt", if (index == 0) "原有用户修改" else assetFile(filename).readText(Charsets.UTF_8))
                 .put("builtIn", true).put("assetName", filename).put("createdOrder", index))
@@ -220,12 +338,13 @@ class PromptRepositoryTest {
 
         repo.migrateIfNeeded()
         val catalog = repo.catalogs.first()
-        assertEquals(PromptRepository.builtIns.take(5).map { it.first },
-            catalog.modes.take(5).map { it.id })
+        assertEquals(PromptRepository.builtIns.map { it.first },
+            catalog.modes.filter { it.builtIn }.map { it.id })
         assertEquals("existing-custom", catalog.selectedModeId)
         assertEquals("原有用户修改", catalog.modes.first().prompt)
         assertEquals("原有自定义正文", catalog.modes.last().prompt)
-        assertEquals(assetFile("信息抢救.md").readText(Charsets.UTF_8), catalog.modes[4].prompt)
+        assertEquals(assetFile("信息抢救.md").readText(Charsets.UTF_8),
+            catalog.modes.single { it.id == "builtin.info_rescue.v1" }.prompt)
     } }
 
     @Test fun existingCatalogGainsTwoExternalBuiltInsWithoutChangingUserData() = runBlocking {
@@ -245,7 +364,7 @@ class PromptRepositoryTest {
 
             repo.migrateIfNeeded()
             val catalog = repo.catalogs.first()
-            assertEquals(PromptRepository.builtIns.map { it.first }, catalog.modes.take(7).map { it.id })
+            assertEquals(PromptRepository.builtIns.take(7).map { it.first }, catalog.modes.take(7).map { it.id })
             assertEquals("existing-custom", catalog.selectedModeId)
             assertEquals("原有用户修改", catalog.modes.first().prompt)
             assertEquals("原有自定义正文", catalog.modes.last().prompt)

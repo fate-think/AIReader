@@ -116,8 +116,8 @@ class ReadingHistoryViewModel(application: Application) : AndroidViewModel(appli
 
     fun deleteMany(ids: Set<String>, onDone: (Boolean) -> Unit = {}) = viewModelScope.launch {
         try {
-            withContext(Dispatchers.IO) { repository.deleteMany(ids) }
-            onDone(true)
+            val deleted = withContext(Dispatchers.IO) { repository.deleteMany(ids) }
+            onDone(deleted > 0)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
             _state.value = _state.value.copy(message = "批量删除失败，请重试。")
@@ -127,8 +127,8 @@ class ReadingHistoryViewModel(application: Application) : AndroidViewModel(appli
 
     fun clearAll(onDone: (Boolean) -> Unit = {}) = viewModelScope.launch {
         try {
-            withContext(Dispatchers.IO) { repository.clearAll() }
-            onDone(true)
+            val deleted = withContext(Dispatchers.IO) { repository.clearAll() }
+            onDone(deleted > 0)
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) {
             _state.value = _state.value.copy(message = "清空历史失败，请重试。")

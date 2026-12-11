@@ -22,7 +22,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 
-private val Context.dataStore by preferencesDataStore("reader_settings")
+internal val Context.dataStore by preferencesDataStore("reader_settings")
 
 enum class ReadingStatus { Idle, Loading, WaitingResponse, Thinking, WaitingForRetry, Retrying, Streaming, Completed,
     Cancelled, Interrupted, RetryExhausted, Error }
@@ -76,6 +76,9 @@ data class FinalRequestPreview(
     val userMessage: String
 )
 
+data class ReadingFollowupOrigin(val sourceId: String, val workItemId: String,
+    val prompt: String, val articleSent: String)
+
 private data class HtmlCacheEntry(
     val markdown: String,
     val fontSizePx: Int,
@@ -107,6 +110,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     val apiNotices = apiNoticeChannel.receiveAsFlow()
     private var selectedApiKey: String? = null
     private var readingJob: Job? = null
+    private var readingWorkItemId: String = java.util.UUID.randomUUID().toString()
+    private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
     private var testJob: Job? = null
     @Volatile private var testCall: Call? = null
@@ -148,6 +153,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             val themeMode = themeSettings.mode.first()
             val languageMode = languageSettings.language.first()
             val historyOptions = historySettings.options.first()
+            promptRepository.warmDefaults()
             promptRepository.migrateIfNeeded()
             _state.value = _state.value.copy(preprocessOptions = options,
                 globalApiSettings = globalApiSettings, globalApiSettingsReady = true,
@@ -155,7 +161,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                 historyOptions = historyOptions)
             promptRepository.catalogs.collect { catalog ->
                 _state.value = _state.value.copy(
-                    modes = catalog.modes, selectedModeId = catalog.selectedModeId, loaded = true
+                    modes = catalog.modes, selectedModeId = catalog.selectedModeId, loaded = true,
+                    storageError = promptRepository.assetWarnings().takeIf { it.isNotEmpty() }?.let {
+                        "提示词资源或当前选择异常：${it.joinToString()}。原有数据未被覆盖。"
+                    }
                 )
             }
         } catch (cancelled: CancellationException) {
@@ -225,13 +234,45 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
     }
-    fun selectMode(id: String) = viewModelScope.launch {
-        try { promptRepository.select(id) }
+    fun selectMode(id: String, onComplete: (Boolean) -> Unit = {}) = viewModelScope.launch {
+        val saved = try {
+            promptRepository.select(id)
+            true
+        }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { _state.value = _state.value.copy(storageError = "无法保存阅读模式选择。") }
+        catch (_: Exception) {
+            _state.value = _state.value.copy(storageError = "无法保存阅读模式选择。")
+            false
+        }
+        onComplete(saved)
     }
     fun setArticle(value: String) { _state.value = _state.value.copy(article = value) }
-    fun clearArticle() = setArticle("")
+    fun clearArticle() {
+        if (_state.value.article.isNotEmpty()) readingWorkItemId = java.util.UUID.randomUUID().toString()
+        setArticle("")
+    }
+    fun articleWorkItemId(): String = readingWorkItemId
+    fun followupSource(): ReadingFollowupOrigin? = followupOrigin?.takeIf {
+        _state.value.result.isNotBlank() && _state.value.markdownSource in
+            setOf(MarkdownSource.AI, MarkdownSource.EDITED_AI)
+    }
+
+    fun chatRequestSnapshot(): Pair<ApiConfig, String> {
+        if (readingJob?.isActive == true) throw ApiException("请先结束当前阅读生成。")
+        val snapshot = _state.value
+        if (!snapshot.globalApiSettingsReady) throw ApiException("全局 API 参数尚未载入。")
+        val key = selectedApiKey?.takeIf { it.isNotBlank() }
+            ?: throw ApiException("请先为当前 API 配置填写 API Key。")
+        val config = snapshot.globalApiSettings.applyTo(configFrom(snapshot.settings))
+        client.validate(config, key)
+        return config to key
+    }
+
+    fun setReasoningEffortQuick(effort: ReasoningEffort) {
+        val current = _state.value.globalApiSettings
+        if (!_state.value.globalApiSettingsReady || current.reasoning.reasoningEffort == effort) return
+        saveGlobalApiSettings(current.copy(reasoning = current.reasoning.copy(reasoningEffort = effort))) { }
+    }
     fun processedArticle(): String = ArticlePreprocessor.process(_state.value.article, _state.value.preprocessOptions)
 
     fun savePreprocessOptions(options: PreprocessOptions) {
@@ -296,6 +337,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val apiName = snapshot.apiProfiles.firstOrNull { it.id == snapshot.selectedApiProfileId }?.name.orEmpty()
         val historyCapture = HistoryCapture.start(snapshot.article, mode, config.modelId,
             apiName, snapshot.historyOptions, request.userMessage)
+        val origin = ReadingFollowupOrigin(historyCapture.requestId, readingWorkItemId,
+            request.prompt, request.processedArticle)
+        followupOrigin = null
         val generation = requestGeneration.next()
         accumulated = StringBuilder()
         accumulatedThinking = StringBuilder()
@@ -339,6 +383,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                             val finishedReport = accumulated.toString()
                             _state.value = _state.value.withGeneratedMarkdown(
                                 finishedReport, ReadingStatus.Completed)
+                            followupOrigin = origin
                             historyCapture.onEvent(event, finishedReport)?.let { record ->
                                 viewModelScope.launch(Dispatchers.IO) {
                                     try { historyRepository.insertOnce(record) }
@@ -401,7 +446,26 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         accumulated = StringBuilder()
         accumulatedThinking = StringBuilder()
         cachedHtml = null
+        followupOrigin = null
         _state.value = _state.value.withClearedMarkdown()
+    }
+
+    /** Replaces only the unsaved reading workspace after clipboard text has been validated. */
+    fun importClipboardArticle(text: String) {
+        require(text.isNotBlank())
+        requestGeneration.invalidate()
+        readingCall?.cancel()
+        readingJob?.cancel()
+        readingCall = null
+        readingJob = null
+        accumulated = StringBuilder()
+        accumulatedThinking = StringBuilder()
+        cachedHtml = null
+        pendingExport = null
+        pendingHtmlExport = null
+        followupOrigin = null
+        readingWorkItemId = java.util.UUID.randomUUID().toString()
+        _state.value = _state.value.withClearedMarkdown().copy(article = text)
     }
 
     fun prepareMarkdownExport(): Boolean {
@@ -590,14 +654,20 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         return client.listModels(config, key)
     }
 
-    fun selectApiProfile(id: String, notifySuccess: Boolean = false) = viewModelScope.launch {
+    fun selectApiProfile(id: String, notifySuccess: Boolean = false,
+                         onComplete: (Boolean) -> Unit = {}) = viewModelScope.launch {
         try {
             apiProfilesRepository.select(id)
+            applyApiCatalog(apiProfilesRepository.catalogs.first())
             _state.value = _state.value.copy(settingsMessage = null)
             if (notifySuccess) apiNoticeChannel.send("已切换 API 配置")
+            onComplete(true)
         }
         catch (cancelled: CancellationException) { throw cancelled }
-        catch (_: Exception) { _state.value = _state.value.copy(settingsMessage = "无法切换 API 配置。") }
+        catch (_: Exception) {
+            _state.value = _state.value.copy(settingsMessage = "无法切换 API 配置。")
+            onComplete(false)
+        }
     }
 
     fun copyApiProfile(id: String, name: String) = viewModelScope.launch {

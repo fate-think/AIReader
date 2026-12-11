@@ -10,6 +10,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -32,7 +33,7 @@ class GlobalApiSettingsStoreTest {
         assertEquals(8192, request.maxOutputTokens)
         assertTrue(request.sendMaxTokens)
         assertTrue(request.streaming)
-        assertEquals(ReasoningSettings(true, ReasoningEffort.MEDIUM), request.reasoning)
+        assertEquals(ReasoningSettings(true, ReasoningEffort.LOW), request.reasoning)
         assertEquals(NetworkStabilitySettings(), request.network)
     }
 
@@ -50,7 +51,7 @@ class GlobalApiSettingsStoreTest {
             assertTrue(defaults.sendMaxTokens)
             assertEquals(8192, defaults.maxOutputTokens)
             assertTrue(defaults.streaming)
-            assertEquals(ReasoningSettings(true, ReasoningEffort.MEDIUM), defaults.reasoning)
+            assertEquals(ReasoningSettings(true, ReasoningEffort.LOW), defaults.reasoning)
             assertEquals(NetworkStabilitySettings(), defaults.network)
             val edited = defaults.copy(sendMaxTokens = false, maxOutputTokens = 4096,
                 reasoning = ReasoningSettings(false, ReasoningEffort.HIGH),
@@ -75,6 +76,31 @@ class GlobalApiSettingsStoreTest {
             val error = runCatching { GlobalApiSettingsStore(dataStore).initializeIfNeeded() }.exceptionOrNull()
             assertTrue(error != null)
             assertEquals("{broken", dataStore.data.first()[key])
+        } finally {
+            scope.coroutineContext[Job]!!.cancelAndJoin()
+            file.delete()
+        }
+    }
+
+    @Test fun missingOrInvalidReasoningEffortFallsBackWithoutReplacingStoredSettings() = runBlocking {
+        val file = File.createTempFile("aireader-global-effort-", ".preferences_pb").apply { delete() }
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val dataStore = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+            val store = GlobalApiSettingsStore(dataStore)
+            val key = stringPreferencesKey("global_api_settings_v1")
+            store.initializeIfNeeded()
+            val raw = JSONObject(dataStore.data.first()[key]!!)
+                .put("reasoningEffort", "unknown").toString()
+            dataStore.edit { it[key] = raw }
+            store.initializeIfNeeded()
+            assertEquals(ReasoningEffort.LOW, store.settings.first().reasoning.reasoningEffort)
+            assertEquals(raw, dataStore.data.first()[key])
+            val missing = JSONObject(raw).apply { remove("reasoningEffort") }.toString()
+            dataStore.edit { it[key] = missing }
+            store.initializeIfNeeded()
+            assertEquals(ReasoningEffort.LOW, store.settings.first().reasoning.reasoningEffort)
+            assertEquals(missing, dataStore.data.first()[key])
         } finally {
             scope.coroutineContext[Job]!!.cancelAndJoin()
             file.delete()

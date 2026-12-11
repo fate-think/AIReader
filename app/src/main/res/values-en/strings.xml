@@ -325,7 +325,7 @@
     <string name="ui_324">Advanced model parameters</string>
     <string name="ui_326">Default API configuration</string>
     <string name="ui_dyn_char_count">%1$s characters</string>
-    <string name="ui_dyn_font_size">HTML font size: %1$spx</string>
+    <string name="ui_dyn_font_size">Reading font size: %1$spx</string>
     <string name="ui_dyn_preprocess_count">Before: %1$s characters · After: %2$s characters</string>
     <string name="ui_dyn_restore_prompt">Restore the prompt text for “%1$s” from the APK.</string>
     <string name="ui_dyn_delete_prompt">Delete “%1$s”? This cannot be undone.</string>
@@ -363,4 +363,6 @@
     <string name="ui_345">Saved</string>
     <string name="ui_346">Deleted</string>
     <string name="ui_347">Defaults restored</string>
+    <string name="chat_user_message_copied">Message copied</string>
+    <string name="history_clear_completed">History cleared</string>
 </resources>

@@ -41,8 +41,10 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
     val entries = settingsHomeDestinations.map { destination -> when (destination) {
         SettingsDestination.API_LIST -> Triple(destination, "模型、思考深度、超时与重试", R.drawable.ic_smart_toy)
         SettingsDestination.APPEARANCE -> Triple(destination, "跟随系统、浅色、深色", R.drawable.ic_dark_mode)
+        SettingsDestination.FONTS -> Triple(destination, "导入、预览与管理应用字体", R.drawable.ic_font)
         SettingsDestination.LANGUAGE -> Triple(destination, "简体中文、繁體中文、English", null)
-        SettingsDestination.HISTORY_DATA -> Triple(destination, "自动保存、原文存储、历史清理", R.drawable.ic_history)
+        SettingsDestination.QUICK_READ -> Triple(destination, "通知栏快捷入口、剪贴板阅读", R.drawable.ic_quick_read_notification)
+        SettingsDestination.HISTORY_DATA -> Triple(destination, "自动保存、原文存储、记录管理", R.drawable.ic_history)
         SettingsDestination.ABOUT -> Triple(destination, "版本信息、应用说明", null)
         else -> error("不是设置首页菜单")
     } }
@@ -59,6 +61,39 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
                     trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null) })
             }
         }
+    }
+}
+
+@Composable
+fun QuickReadSettingsScreen(preference: QuickReadPreference?, allowed: Boolean,
+                            onToggle: (Boolean) -> Unit, onOpenNotificationSettings: () -> Unit,
+                            modifier: Modifier = Modifier) {
+    Column(modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                UiText("通知栏快捷入口", style = MaterialTheme.typography.titleMedium)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    UiText("启用快捷阅读通知", modifier = Modifier.weight(1f))
+                    Switch(checked = preference?.enabled == true, enabled = preference != null,
+                        onCheckedChange = onToggle)
+                }
+                UiText("在通知栏显示「剪贴板阅读」快捷入口")
+                UiText("当前状态：${if (preference?.enabled != true) "未启用" else if (allowed) "通知可用" else "系统通知权限或渠道已关闭"}",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        ElevatedCard(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                UiText("功能说明", style = MaterialTheme.typography.titleMedium)
+                UiText("复制文字后，下拉通知栏即可快速打开 AI 阅读。\n\n点击 AIReader 快捷通知后，自动打开应用并导入剪贴板文字。\n\n不会自动开始 AI 阅读，仍需用户手动点击生成。")
+            }
+        }
+        OutlinedButton(onClick = onOpenNotificationSettings, modifier = Modifier.fillMaxWidth()) {
+            UiText("管理通知权限")
+        }
+        UiText("系统通知权限关闭时，快捷阅读通知可能无法显示。",
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -196,8 +231,10 @@ fun LanguageSettingsScreen(state: ReaderState, model: ReaderViewModel, modifier:
 fun HistoryDataSettingsScreen(state: ReaderState, model: ReaderViewModel,
                               historyModel: ReadingHistoryViewModel,
                               historyState: ReadingHistoryState,
+                              chatModel: ChatViewModel, chatState: ChatUiState,
                               onOpenHistory: () -> Unit, modifier: Modifier = Modifier) {
     var confirmClearHistory by remember { mutableStateOf(false) }
+    var confirmClearChat by remember { mutableStateOf(false) }
     Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         UiText("本地阅读历史", style = MaterialTheme.typography.titleLarge)
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -223,11 +260,28 @@ fun HistoryDataSettingsScreen(state: ReaderState, model: ReaderViewModel,
         }
         historyState.message?.let { UiText(it, color = MaterialTheme.colorScheme.error) }
         state.settingsMessage?.let { UiText(it) }
+        HorizontalDivider()
+        UiText("AI 对话记录", style = MaterialTheme.typography.titleLarge)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            UiText("自动保存AI对话记录", modifier = Modifier.weight(1f))
+            Switch(checked = chatState.autoSave, onCheckedChange = { chatModel.setAutoSave(it) })
+        }
+        UiText("包含普通 AI 聊天和上下文对话。", style = MaterialTheme.typography.bodySmall)
+        OutlinedButton(onClick = { confirmClearChat = true },
+            enabled = !chatState.generating, modifier = Modifier.fillMaxWidth()) {
+            UiText("清空全部AI对话记录")
+        }
+        chatState.message?.let { UiText(it, color = MaterialTheme.colorScheme.error) }
     }
     if (confirmClearHistory) ConfirmModeActionDialog("确定清空全部阅读历史？",
         "全部已保存的报告和文章原文将从本机删除，无法恢复。提示词、API 配置及密钥不会改变。",
         onConfirm = { historyModel.clearAll(); confirmClearHistory = false },
         onDismiss = { confirmClearHistory = false })
+    if (confirmClearChat) ConfirmModeActionDialog("确定清空全部AI对话记录？",
+        "全部已保存和未保存的 AI 对话、回答版本及分支都会删除，无法恢复。阅读历史和当前文章、报告不受影响。",
+        onConfirm = { chatModel.clearAll(); confirmClearChat = false },
+        onDismiss = { confirmClearChat = false })
 }
 
 @Suppress("DEPRECATION")
@@ -273,7 +327,9 @@ fun AboutScreen(modifier: Modifier = Modifier) {
 @Composable
 fun ApiSettingsEditor(state: ReaderState, model: ReaderViewModel, isNew: Boolean,
                       onBack: () -> Unit, onSaved: () -> Unit,
-                      snackbarHostState: SnackbarHostState, modifier: Modifier) {
+                      snackbarHostState: SnackbarHostState, modifier: Modifier,
+                      externalExitRequest: Long? = null,
+                      onExternalExitCancelled: () -> Unit = {}) {
     val selectedProfile = if (isNew) null else state.apiProfiles.firstOrNull { it.id == state.selectedApiProfileId }
     val uiContext = LocalContext.current
     val initial = if (isNew) ApiSettings() else state.settings
@@ -313,6 +369,9 @@ fun ApiSettingsEditor(state: ReaderState, model: ReaderViewModel, isNew: Boolean
     }
     val changed = savedSnapshot.hasUnsavedChanges(profileName, draft, newApiKey, deleteApiKey)
     val requestBack = { if (!saving) { if (changed) confirmDiscard = true else onBack() } }
+    LaunchedEffect(externalExitRequest, saving) {
+        if (externalExitRequest != null && !saving) requestBack()
+    }
     BackHandler(onBack = requestBack)
     var testNotice by remember(editorId) { mutableStateOf<ApiTestNotice?>(null) }
     var testNoticeId by remember(editorId) { mutableIntStateOf(0) }
@@ -455,5 +514,8 @@ fun ApiSettingsEditor(state: ReaderState, model: ReaderViewModel, isNew: Boolean
     if (confirmDiscard) ConfirmModeActionDialog("放弃未保存的 API 修改？",
         "当前编辑内容尚未保存。",
         onConfirm = { confirmDiscard = false; onBack() },
-        onDismiss = { confirmDiscard = false })
+        onDismiss = {
+            confirmDiscard = false
+            if (externalExitRequest != null) onExternalExitCancelled()
+        })
 }

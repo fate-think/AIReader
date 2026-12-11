@@ -21,12 +21,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.ByteArrayInputStream
+import java.io.FileInputStream
 
 @Composable
-fun HtmlPreview(html: String, fontSizePx: Int, onFontSizeChange: (Int) -> Unit, onClose: () -> Unit) {
+fun HtmlPreview(html: String, fontSizePx: Int, fontRepository: FontRepository,
+                activeFont: ImportedFont?, onFontSizeChange: (Int) -> Unit, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
     val webBackground = MaterialTheme.colorScheme.background.toArgb()
+    val fontUrl = activeFont?.let { "https://appassets.androidplatform.net/fonts/${it.id}.ttf" }
+    val document = if (fontUrl == null) html else html
+        .replace("style-src 'unsafe-inline';", "style-src 'unsafe-inline'; font-src 'self';")
+        .replace("</style>", """@font-face { font-family: AIReaderCustom; src: url('$fontUrl') format('truetype'); }
+body { font-family: AIReaderCustom, system-ui, sans-serif; }
+pre, code { font-family: ui-monospace, monospace; }
+</style>""")
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)
         .statusBarsPadding().navigationBarsPadding()) {
         Surface(Modifier.fillMaxWidth()) {
@@ -38,7 +47,7 @@ fun HtmlPreview(html: String, fontSizePx: Int, onFontSizeChange: (Int) -> Unit, 
                 TextButton(onClick = { onFontSizeChange(fontSizePx + 1) }, enabled = fontSizePx < 36) { UiText("A+") }
             }
         }
-        key(html) { AndroidView(factory = { viewContext ->
+        key(html, activeFont?.id) { AndroidView(factory = { viewContext ->
             WebView(viewContext).apply {
                 setBackgroundColor(webBackground)
                 settings.javaScriptEnabled = false
@@ -60,17 +69,29 @@ fun HtmlPreview(html: String, fontSizePx: Int, onFontSizeChange: (Int) -> Unit, 
                         return true
                     }
 
-                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? =
-                        if (request.url.scheme == "data" || request.url.scheme == "about") null
-                        else WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                        if (request.url.scheme == "data" || request.url.scheme == "about") return null
+                        if (activeFont != null && request.url.toString() == fontUrl) {
+                            return try {
+                                val file = fontRepository.file(activeFont)
+                                if (file.isFile && file.length() in 12L..FontRepository.MAX_FONT_BYTES)
+                                    WebResourceResponse("font/ttf", null, FileInputStream(file))
+                                else emptyResponse()
+                            } catch (_: Exception) { emptyResponse() }
+                        }
+                        return emptyResponse()
+                    }
 
                     override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                        if (url != null && !url.startsWith("about:blank") && !url.startsWith("data:")) view.stopLoading()
+                        if (url != null && !url.startsWith("about:blank") && !url.startsWith("data:") &&
+                            url != "https://appassets.androidplatform.net/") view.stopLoading()
                     }
                 }
-                loadDataWithBaseURL(null, html, "text/html", "UTF-8", null)
+                loadDataWithBaseURL("https://appassets.androidplatform.net/", document, "text/html", "UTF-8", null)
             }
         }, update = { /* Snapshot HTML stays fixed while this screen is open. */ },
             modifier = Modifier.weight(1f), onRelease = { it.destroy() }) }
     }
 }
+
+private fun emptyResponse() = WebResourceResponse("text/plain", "UTF-8", ByteArrayInputStream(ByteArray(0)))

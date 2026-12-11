@@ -14,7 +14,7 @@ data class GlobalApiSettings(
     val sendMaxTokens: Boolean = true,
     val maxOutputTokens: Int = 8192,
     val streaming: Boolean = true,
-    val reasoning: ReasoningSettings = ReasoningSettings(true, ReasoningEffort.MEDIUM),
+    val reasoning: ReasoningSettings = ReasoningSettings(true, ReasoningEffort.LOW),
     val network: NetworkStabilitySettings = NetworkStabilitySettings()
 ) {
     fun validate() {
@@ -69,7 +69,7 @@ class GlobalApiSettingsStore(private val dataStore: DataStore<Preferences>) {
         val json = JSONObject(raw)
         require(json.getInt("version") == 1) { "未知全局 API 参数版本。" }
         val required = listOf("allowHttp", "sendMaxTokens", "maxOutputTokens", "streaming",
-            "sendReasoningEffort", "reasoningEffort", "autoRetry", "retryHttp504",
+            "sendReasoningEffort", "autoRetry", "retryHttp504",
             "maxRetries", "connectTimeoutSeconds", "readTimeoutSeconds")
         require(required.all(json::has)) { "全局 API 参数字段不完整。" }
         return GlobalApiSettings(
@@ -78,9 +78,9 @@ class GlobalApiSettingsStore(private val dataStore: DataStore<Preferences>) {
             maxOutputTokens = json.getInt("maxOutputTokens"),
             streaming = json.getBoolean("streaming"),
             reasoning = ReasoningSettings(json.getBoolean("sendReasoningEffort"),
-                requireNotNull(ReasoningEffort.entries.firstOrNull {
-                    it.apiValue == json.getString("reasoningEffort")
-                }) { "无效的思考深度参数。" }),
+                ReasoningEffort.entries.firstOrNull {
+                    it.apiValue == json.optString("reasoningEffort")
+                } ?: ReasoningEffort.LOW),
             network = NetworkStabilitySettings(json.getBoolean("autoRetry"),
                 json.getInt("maxRetries"), json.getInt("connectTimeoutSeconds"),
                 json.getInt("readTimeoutSeconds"), json.getBoolean("retryHttp504"))

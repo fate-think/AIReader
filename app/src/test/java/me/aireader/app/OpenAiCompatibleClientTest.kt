@@ -120,6 +120,23 @@ class OpenAiCompatibleClientTest {
         assertEquals(message, messages.getJSONObject(0).getString("content"))
     }
 
+    @Test fun chatRequestPreservesRolesAndUsesExistingGlobalParameters() {
+        val request = client.buildMessagesRequest(config().copy(maxOutputTokens = 4096,
+            reasoning = ReasoningSettings(true, ReasoningEffort.HIGH)), key,
+            listOf(ApiChatMessage("user", "fixed context"), ApiChatMessage("user", "Q1"),
+                ApiChatMessage("assistant", "A1"), ApiChatMessage("user", "Q2")))
+        val buffer = okio.Buffer()
+        request.body!!.writeTo(buffer)
+        val body = JSONObject(buffer.readUtf8())
+        val messages = body.getJSONArray("messages")
+        assertEquals(4, messages.length())
+        assertEquals("assistant", messages.getJSONObject(2).getString("role"))
+        assertEquals("Q2", messages.getJSONObject(3).getString("content"))
+        assertEquals(4096, body.getInt("max_tokens"))
+        assertEquals("high", body.getString("reasoning_effort"))
+        assertFalse(body.has("max_completion_tokens"))
+    }
+
     @Test fun temperatureCanBeOmittedAndMaxTokensIsCorrect() {
         val request = client.buildRequest(config().copy(sendTemperature = false, maxOutputTokens = 8192), key, "正文")
         val buffer = okio.Buffer()
