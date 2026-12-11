@@ -5,55 +5,44 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
-    <!-- 整体缩放至 78% 并校正视觉中心，保证桌面图标四周留白充足 -->
-    <group
-        android:pivotX="54.02"
-        android:pivotY="53.96"
-        android:scaleX="0.82"
-        android:scaleY="0.82"
-        android:translateX="-0.02"
-        android:translateY="0.04">
+    <!-- 左侧书页轮廓（蓝色） -->
+    <path
+        android:pathData="M50.51,46.11 C45.05,42.77 38.07,41.26 32.91,41.26 Q30.48,41.26 30.48,43.68 L30.48,67.05 Q30.48,69.47 32.91,69.47 C38.67,69.47 45.05,70.99 50.51,74.02"
+        android:strokeColor="#FF2E7FC2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
 
-        <!-- 左侧书页轮廓（蓝色） -->
-        <path
-            android:pathData="M49.76,44.34 C43.1,40.27 34.59,38.42 28.3,38.42 Q25.34,38.42 25.34,41.38 L25.34,69.87 Q25.34,72.83 28.3,72.83 C35.33,72.83 43.1,74.68 49.76,78.38"
-            android:strokeColor="#FF2E7FC2"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="3.7" />
+    <!-- 右侧书页轮廓与中缝（绿色） -->
+    <path
+        android:pathData="M50.51,46.11 L50.51,74.02 C55.97,70.99 62.34,69.47 68.10,69.47 Q70.53,69.47 70.53,67.05 L70.53,43.68 Q70.53,41.26 68.10,41.26 C62.95,41.26 55.97,42.77 50.51,46.11 Z"
+        android:strokeColor="#FF2E9E4F"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
 
-        <!-- 右侧书页轮廓与中缝（绿色） -->
-        <path
-            android:pathData="M49.76,44.34 L49.76,78.38 C56.42,74.68 64.19,72.83 71.22,72.83 Q74.18,72.83 74.18,69.87 L74.18,41.38 Q74.18,38.42 71.22,38.42 C64.93,38.42 56.42,40.27 49.76,44.34 Z"
-            android:strokeColor="#FF2E9E4F"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="3.7" />
+    <!-- 左侧书页文字线条（深蓝灰） -->
+    <path
+        android:pathData="M35.64,49.75 Q40.49,50.36 45.35,51.57 M35.64,55.82 Q40.49,56.43 45.35,57.64 M35.64,61.89 Q40.49,62.50 45.35,63.71"
+        android:strokeColor="#FF1E2538"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
 
-        <!-- 左侧书页文字线条（深蓝灰） -->
-        <path
-            android:pathData="M31.63,48.78 Q37.55,49.52 43.47,51.0 M31.63,56.18 Q37.55,56.92 43.47,58.4 M31.63,63.58 Q37.55,64.32 43.47,65.8"
-            android:strokeColor="#FF1E2538"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="3.7" />
+    <!-- 右侧书页上下文字线条（深蓝灰） -->
+    <path
+        android:pathData="M55.66,51.57 Q60.52,50.36 65.37,49.75 M55.66,63.71 Q60.52,62.50 65.37,61.89"
+        android:strokeColor="#FF1E2538"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
 
-        <!-- 右侧书页上下文字线条（深蓝灰） -->
-        <path
-            android:pathData="M56.05,51.0 Q61.97,49.52 67.89,48.78 M56.05,65.8 Q61.97,64.32 67.89,63.58"
-            android:strokeColor="#FF1E2538"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="3.7" />
-
-        <!-- 顶部飘出并环绕穿入右侧中段高亮文字的丝带流线（绿色） -->
-        <path
-            android:pathData="M41.62,29.54 C47.17,36.57 55.31,35.09 64.56,32.13 C75.29,28.8 83.06,33.61 82.69,43.23 C82.32,52.11 73.81,55.81 63.82,56.92 Q59.75,57.29 56.05,58.4"
-            android:strokeColor="#FF2E9E4F"
-            android:strokeLineCap="round"
-            android:strokeLineJoin="round"
-            android:strokeWidth="3.7" />
-
-    </group>
+    <!-- 顶部飘出并环绕穿入右侧中段高亮文字的丝带流线（绿色） -->
+    <path
+        android:pathData="M43.83,33.98 C48.38,39.74 55.06,38.53 62.64,36.10 C71.44,33.37 77.81,37.31 77.51,45.20 C77.21,52.48 70.23,55.52 62.04,56.43 Q58.70,56.73 55.66,57.64"
+        android:strokeColor="#FF2E9E4F"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.03" />
 
 </vector>
