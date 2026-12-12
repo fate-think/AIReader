@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -24,6 +25,7 @@ class ReaderArticleVisibilityTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
     private val article get() = ui.onNodeWithTag("readerArticle")
+    private val markdown get() = ui.onNodeWithTag("readerMarkdownEditor")
     private val action get() = ui.onNodeWithTag("readerAction")
     private val viewport get() = ui.onNodeWithTag("readerViewport")
 
@@ -42,13 +44,13 @@ class ReaderArticleVisibilityTest {
         ui.waitForIdle()
     }
 
-    private fun paste(text: String) {
+    private fun paste(text: String, editor: SemanticsNodeInteraction = article) {
         ui.runOnIdle {
             val clipboard = requireNotNull(ui.activity.getSystemService(ClipboardManager::class.java))
             clipboard.setPrimaryClip(ClipData.newPlainText("reader test", text))
         }
-        article.performSemanticsAction(SemanticsActions.PasteText)
-        article.assertTextContains(text, substring = true)
+        editor.performSemanticsAction(SemanticsActions.PasteText)
+        editor.assertTextContains(text, substring = true)
         ui.waitForIdle()
     }
 
@@ -80,5 +82,31 @@ class ReaderArticleVisibilityTest {
         assertEditorEndVisible()
         paste("Third paragraph.")
         assertEditorEndVisible()
+    }
+
+    @Test fun markdownPasteRevealsEditorBottomWithAndWithoutKeyboard() {
+        markdown.performScrollTo().performClick()
+        setKeyboard(false)
+        paste("Markdown paragraph.\n".repeat(600), markdown)
+        assertMarkdownBottomVisible()
+
+        setKeyboard(true)
+        viewport.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -10000f) }
+        ui.waitForIdle()
+        markdown.assertIsFocused()
+        val hidden = markdown.getUnclippedBoundsInRoot()
+        val view = viewport.getUnclippedBoundsInRoot()
+        assertTrue("Expected Markdown bottom below viewport: field=$hidden viewport=$view",
+            hidden.bottom > view.bottom)
+
+        paste("## More Markdown\n".repeat(600), markdown)
+        assertMarkdownBottomVisible()
+    }
+
+    private fun assertMarkdownBottomVisible() {
+        val field = markdown.getUnclippedBoundsInRoot()
+        val view = viewport.getUnclippedBoundsInRoot()
+        assertTrue("Markdown bottom must be visible: field=$field viewport=$view",
+            field.bottom > view.top && field.bottom + 15.dp <= view.bottom)
     }
 }
