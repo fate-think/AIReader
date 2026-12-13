@@ -18,8 +18,8 @@ android {
         applicationId = "me.aireader.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "2.8.0"
+        versionCode = 47
+        versionName = "2.8.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         if (arm64Only) {
             ndk {
