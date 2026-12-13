@@ -10,8 +10,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -42,10 +40,10 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
         SettingsDestination.API_LIST -> Triple(destination, "模型、思考深度、超时与重试", R.drawable.ic_smart_toy)
         SettingsDestination.APPEARANCE -> Triple(destination, "跟随系统、浅色、深色", R.drawable.ic_dark_mode)
         SettingsDestination.FONTS -> Triple(destination, "导入、预览与管理应用字体", R.drawable.ic_font)
-        SettingsDestination.LANGUAGE -> Triple(destination, "简体中文、繁體中文、English", null)
+        SettingsDestination.LANGUAGE -> Triple(destination, "简体中文、繁體中文、English", R.drawable.ic_language)
         SettingsDestination.QUICK_READ -> Triple(destination, "通知栏快捷入口、剪贴板阅读", R.drawable.ic_quick_read_notification)
         SettingsDestination.HISTORY_DATA -> Triple(destination, "自动保存、原文存储、记录管理", R.drawable.ic_history)
-        SettingsDestination.ABOUT -> Triple(destination, "版本信息、应用说明", null)
+        SettingsDestination.ABOUT -> Triple(destination, "版本信息、应用说明", R.drawable.ic_about)
         else -> error("不是设置首页菜单")
     } }
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -54,10 +52,7 @@ fun SettingsHomeScreen(onOpen: (SettingsDestination) -> Unit, modifier: Modifier
             ElevatedCard(modifier = Modifier.fillMaxWidth().clickable { onOpen(destination) }) {
                 ListItem(headlineContent = { UiText(destination.title) },
                     supportingContent = { UiText(description) },
-                    leadingContent = {
-                        if (icon == null) Icon(Icons.Outlined.Info, contentDescription = null)
-                        else Icon(painterResource(icon), contentDescription = null)
-                    },
+                    leadingContent = { Icon(painterResource(icon), contentDescription = null) },
                     trailingContent = { Icon(painterResource(R.drawable.ic_chevron_right), contentDescription = null) })
             }
         }
