@@ -5,6 +5,11 @@ plugins {
     id("com.google.devtools.ksp")
 }
 
+val arm64Only = providers.gradleProperty("arm64Only")
+    .map { it.toBoolean() }
+    .orElse(false)
+    .get()
+
 android {
     namespace = "me.aireader.app"
     compileSdk = 35
@@ -13,9 +18,14 @@ android {
         applicationId = "me.aireader.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 46
-        versionName = "2.8.0"
+        versionCode = 47
+        versionName = "2.8.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        if (arm64Only) {
+            ndk {
+                abiFilters.add("arm64-v8a")
+            }
+        }
     }
 
     compileOptions {

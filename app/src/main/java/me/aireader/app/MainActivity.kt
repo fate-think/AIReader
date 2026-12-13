@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.BasicTextField
@@ -34,6 +35,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -716,6 +718,25 @@ private fun ReadingFontSizeButtons(size: Int, onChange: (Int) -> Unit) {
     }
 }
 
+private suspend fun ScrollState.revealEditorBottom(
+    fieldBottom: Int,
+    targetBottom: Int,
+    viewportHeight: Int,
+    margin: Int,
+    isDragging: () -> Boolean
+) {
+    withFrameNanos { }
+    if (isDragging()) return
+    // Let the text field finish bringing its cursor into view before moving the page.
+    snapshotFlow { isDragging() || !isScrollInProgress }.first { it }
+    if (isDragging()) return
+    val firstOffset = targetBottom + margin - viewportHeight
+    val lastOffset = fieldBottom - margin
+    if (firstOffset > lastOffset) return
+    val target = value.coerceIn(firstOffset, lastOffset).coerceIn(0, maxValue)
+    if (target != value) scrollTo(target)
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
@@ -724,7 +745,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        onArticleChat: () -> Unit, onNewChat: () -> Unit,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
                        onModeSelected: () -> Unit,
-                       onFullscreen: () -> Unit, readerScroll: androidx.compose.foundation.ScrollState,
+                       onFullscreen: () -> Unit, readerScroll: ScrollState,
                        modifier: Modifier) {
     var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
     var showPreprocessSettings by remember { mutableStateOf(false) }
@@ -766,23 +787,11 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     // These edges are measured inside the scrolling content, including off-screen children.
     // Dragging changes the scroll offset, never the edges or the effect keys.
     val viewportHeight = readerScroll.viewportSize
+    val editorMargin = with(density) { 16.dp.roundToPx() }
     LaunchedEffect(editNumber, articleFocused, viewportHeight, fieldBottom, buttonBottom) {
         if (!articleFocused || viewportHeight <= 0 || fieldBottom <= 0 || buttonBottom <= fieldBottom)
             return@LaunchedEffect
-        withFrameNanos { }
-        if (readerDragging) return@LaunchedEffect
-        // Let the text field finish bringing its cursor into view before moving the page.
-        snapshotFlow { readerDragging || !readerScroll.isScrollInProgress }.first { it }
-        if (readerDragging) return@LaunchedEffect
-        val margin = with(density) { 16.dp.roundToPx() }
-        // Keep a strip of the editor visible above the button. If even this group
-        // cannot fit, leave positioning to the focused editor.
-        val firstOffset = buttonBottom + margin - viewportHeight
-        val lastOffset = fieldBottom - margin
-        if (firstOffset > lastOffset) return@LaunchedEffect
-        val target = readerScroll.value.coerceIn(firstOffset, lastOffset)
-            .coerceIn(0, readerScroll.maxValue)
-        if (target != readerScroll.value) readerScroll.scrollTo(target)
+        readerScroll.revealEditorBottom(fieldBottom, buttonBottom, viewportHeight, editorMargin) { readerDragging }
     }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) {
         model.completeMarkdownExport(it)
@@ -979,9 +988,30 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                     modifier = Modifier.fillMaxWidth()) })
         }
         if (!active && state.markdownViewMode == MarkdownViewMode.EDIT) {
-            OutlinedTextField(value = state.result, onValueChange = model::setMarkdown,
+            var markdownBottom by remember { mutableIntStateOf(0) }
+            var markdownEdits by remember { mutableIntStateOf(0) }
+            LaunchedEffect(markdownEdits, markdownBottom, viewportHeight) {
+                if (markdownEdits > 0 && markdownBottom > 0 && viewportHeight > 0) {
+                    readerScroll.revealEditorBottom(markdownBottom, markdownBottom, viewportHeight, editorMargin) {
+                        readerDragging
+                    }
+                }
+            }
+            OutlinedTextField(value = state.result, onValueChange = { text ->
+                if (text != state.result) {
+                    model.setMarkdown(text)
+                    markdownEdits++
+                }
+            },
                 placeholder = { UiText("可粘贴其他 AI 软件生成的 Markdown，也可编辑 AIReader 生成的阅读报告。") },
-                modifier = Modifier.fillMaxWidth().height(360.dp))
+                modifier = Modifier.fillMaxWidth().height(360.dp).testTag("readerMarkdownEditor")
+                    .onFocusChanged { if (!it.isFocused) markdownEdits = 0 }
+                    .onGloballyPositioned { field ->
+                        contentCoordinates?.let { content ->
+                            markdownBottom = content.localPositionOf(
+                                field, Offset(0f, field.size.height.toFloat())).y.roundToInt()
+                        }
+                    })
         } else if (state.result.isEmpty()) {
             OutlinedCard(Modifier.fillMaxWidth().height(360.dp)) {
                 Box(Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {

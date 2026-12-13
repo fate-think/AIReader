@@ -9,6 +9,7 @@ import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -28,9 +29,12 @@ fun HtmlPreview(html: String, fontSizePx: Int, fontRepository: FontRepository,
                 activeFont: ImportedFont?, onFontSizeChange: (Int) -> Unit, onClose: () -> Unit) {
     BackHandler(onBack = onClose)
     val context = LocalContext.current
-    val webBackground = MaterialTheme.colorScheme.background.toArgb()
+    val webBackground = CardDefaults.outlinedCardColors().containerColor.toArgb()
+    val cssBackground = "#" + (webBackground and 0xFFFFFF).toString(16).padStart(6, '0')
     val fontUrl = activeFont?.let { "https://appassets.androidplatform.net/fonts/${it.id}.ttf" }
-    val document = if (fontUrl == null) html else html
+    val previewHtml = html.replaceFirst("</style>",
+        "html, body { background-color: $cssBackground; }\n</style>")
+    val document = if (fontUrl == null) previewHtml else previewHtml
         .replace("style-src 'unsafe-inline';", "style-src 'unsafe-inline'; font-src 'self';")
         .replace("</style>", """@font-face { font-family: AIReaderCustom; src: url('$fontUrl') format('truetype'); }
 body { font-family: AIReaderCustom, system-ui, sans-serif; }
@@ -47,7 +51,7 @@ pre, code { font-family: ui-monospace, monospace; }
                 TextButton(onClick = { onFontSizeChange(fontSizePx + 1) }, enabled = fontSizePx < 36) { UiText("A+") }
             }
         }
-        key(html, activeFont?.id) { AndroidView(factory = { viewContext ->
+        key(html, activeFont?.id, webBackground) { AndroidView(factory = { viewContext ->
             WebView(viewContext).apply {
                 setBackgroundColor(webBackground)
                 settings.javaScriptEnabled = false
