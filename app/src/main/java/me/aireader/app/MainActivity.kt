@@ -52,6 +52,8 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.runtime.CompositionLocalProvider
@@ -289,8 +291,30 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     fun showQuickReadNotice(message: String) {
         promptActionScope.launch { snackbarHostState.showSnackbar(uiContext.uiString(message)) }
     }
+    var clipboardReplacement by remember { mutableStateOf<Pair<ArticleDocument, String>?>(null) }
+    fun finishClipboardImport(text: String, confirmed: ArticleDocument? = null) {
+        if (!model.importClipboardArticle(text, confirmed)) {
+            clipboardReplacement = model.state.value.document.takeIf { it.segmented }?.let { it to text }
+            return
+        }
+        clipboardReplacement = null
+        page = BottomTab.READING.index
+        settingsDestination = SettingsDestination.HOME
+        historyId = null
+        previewOpen = false
+        htmlPreview = null
+        historyPreviewMarkdown = null
+        historyPreviewHtml = null
+        showQuickReadNotice("已从剪贴板导入文章（${text.length} 字）")
+    }
+    clipboardReplacement?.let { (draft, text) ->
+        ConfirmModeActionDialog(stringResource(R.string.split_replace),
+            stringResource(R.string.split_replace_message, draft.parts.size),
+            onConfirm = { finishClipboardImport(text, draft) }, onDismiss = { clipboardReplacement = null })
+    }
     LaunchedEffect(activity.pendingQuickRead) {
         val requestId = activity.pendingQuickRead ?: return@LaunchedEffect
+        clipboardReplacement = null
         model.state.first { it.loaded }
         snapshotFlow { activity.foreground && activity.windowFocused }.first { it }
         val text = try {
@@ -343,16 +367,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 return@LaunchedEffect
             }
         }
-        page = BottomTab.READING.index
-        settingsDestination = SettingsDestination.HOME
-        historyId = null
-        previewOpen = false
-        htmlPreview = null
-        historyPreviewMarkdown = null
-        historyPreviewHtml = null
-        model.importClipboardArticle(text)
+        finishClipboardImport(text)
         activity.finishQuickRead(requestId)
-        showQuickReadNotice("已从剪贴板导入文章（${text.length} 字）")
     }
     if (quickReadPreference != null && !quickReadPreference!!.guideCompleted && state.loaded &&
         activity.foreground) AlertDialog(
@@ -657,7 +673,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 .verticalScroll(readerScroll)) {
                 ReaderPage(state, model, previewTheme,
                     onHtmlPreview = { htmlPreview = it; previewOpen = true },
-                    onArticleChat = { chatModel.openArticle(model.articleWorkItemId(), state.article) },
+                    onArticleChat = { model.state.value.document.let { chatModel.openArticle(it.workItemId, it.current) } },
+                    onSplitNotice = ::showCapsuleNotice,
                     onNewChat = chatModel::openNormal,
                     onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
                     onContextHistory = chatModel::openContextHistory,
@@ -744,7 +761,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        onHtmlPreview: (String) -> Unit,
                        onArticleChat: () -> Unit, onNewChat: () -> Unit,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
-                       onModeSelected: () -> Unit,
+                       onModeSelected: () -> Unit, onSplitNotice: (String) -> Unit,
                        onFullscreen: () -> Unit, readerScroll: ScrollState,
                        modifier: Modifier) {
     var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
@@ -771,15 +788,22 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     var htmlBusy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val density = androidx.compose.ui.platform.LocalDensity.current
-    var articleField by remember { mutableStateOf(TextFieldValue(state.article)) }
+    val draft = state.document
+    val editorKey = draft.editorKey
+    val focus = LocalFocusManager.current
+    var splitOpen by remember(draft) { mutableStateOf(false) }
+    var clearParts by remember(draft) { mutableStateOf(false) }
+    var restoreBusy by remember(draft) { mutableStateOf(false) }
+    var restoreError by remember(draft) { mutableStateOf<Int?>(null) }
+    var articleField by remember(editorKey) { mutableStateOf(TextFieldValue(state.article)) }
     var contentCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var fieldBottom by remember { mutableIntStateOf(0) }
     var buttonBottom by remember { mutableIntStateOf(0) }
-    val articleInteraction = remember { MutableInteractionSource() }
+    val articleInteraction = remember(editorKey) { MutableInteractionSource() }
     var editNumber by remember { mutableIntStateOf(0) }
     val articleFocused by articleInteraction.collectIsFocusedAsState()
     val readerDragging by readerScroll.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(state.article) {
+    LaunchedEffect(editorKey, state.article) {
         if (articleField.text != state.article) {
             articleField = TextFieldValue(state.article, selection = TextRange(state.article.length))
         }
@@ -799,8 +823,12 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     val htmlExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/html")) {
         model.completeHtmlExport(it)
     }
-    val active = state.status in setOf(ReadingStatus.Loading, ReadingStatus.WaitingResponse,
-        ReadingStatus.Thinking, ReadingStatus.WaitingForRetry, ReadingStatus.Retrying, ReadingStatus.Streaming)
+    val active = state.readingActive
+    val partActionsEnabled = !active && !restoreBusy
+    fun leaveArticleEditor() {
+        focus.clearFocus(force = true)
+        keyboard?.hide()
+    }
     val htmlReady = MarkdownWorkspace.canUseHtml(state.result, active)
     fun requestReading() {
         if (MarkdownWorkspace.requiresOverwriteConfirmation(state.result, state.markdownSource)) {
@@ -861,34 +889,40 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             UiText("文章内容", style = MaterialTheme.typography.titleMedium)
             UiText("${state.article.length} 字", style = MaterialTheme.typography.bodySmall)
         }
-        BasicTextField(value = articleField, onValueChange = { updated ->
-                val textChanged = updated.text !== articleField.text
-                articleField = updated
-                if (textChanged) {
-                    editNumber++
-                    model.setArticle(updated.text)
-                }
-            },
-            maxLines = 10,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-            interactionSource = articleInteraction,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp)
-                .testTag("readerArticle")
-                .onGloballyPositioned { field ->
-                    contentCoordinates?.let { content ->
-                        fieldBottom = content.localPositionOf(field, Offset(0f, field.size.height.toFloat())).y.roundToInt()
+        if (draft.segmented) ArticlePartControls(draft, partActionsEnabled) { position ->
+            leaveArticleEditor()
+            model.selectPart(draft, position)
+        }
+        key(editorKey) {
+            BasicTextField(value = articleField, onValueChange = { updated ->
+                    val textChanged = updated.text !== articleField.text
+                    articleField = updated
+                    if (textChanged) {
+                        editNumber++
+                        model.setArticle(editorKey, updated.text)
                     }
                 },
-            decorationBox = { inner -> OutlinedTextFieldDefaults.DecorationBox(
-                value = articleField.text, innerTextField = inner,
-                enabled = true, singleLine = false,
-                visualTransformation = VisualTransformation.None,
+                maxLines = 10,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
+                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                 interactionSource = articleInteraction,
-                placeholder = { UiText("在这里粘贴文章") }
-            ) })
+                modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 280.dp)
+                    .testTag("readerArticle")
+                    .onGloballyPositioned { field ->
+                        contentCoordinates?.let { content ->
+                            fieldBottom = content.localPositionOf(field, Offset(0f, field.size.height.toFloat())).y.roundToInt()
+                        }
+                    },
+                decorationBox = { inner -> OutlinedTextFieldDefaults.DecorationBox(
+                    value = articleField.text, innerTextField = inner,
+                    enabled = true, singleLine = false,
+                    visualTransformation = VisualTransformation.None,
+                    interactionSource = articleInteraction,
+                    placeholder = { UiText("在这里粘贴文章") }
+                ) })
+        }
         Button(onClick = { if (active) model.stopReading() else requestReading() },
-            enabled = active || state.article.isNotBlank(),
+            enabled = active || draft.currentHasContent,
             modifier = Modifier.fillMaxWidth().testTag("readerAction").onGloballyPositioned { button ->
                 contentCoordinates?.let { content ->
                     buttonBottom = content.localPositionOf(button, Offset(0f, button.size.height.toFloat())).y.roundToInt()
@@ -897,28 +931,51 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             UiText(if (state.status == ReadingStatus.WaitingForRetry) "取消重试" else if (active) "停止生成" else "开始阅读")
         }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = onArticleChat, enabled = state.article.isNotBlank(),
+            OutlinedButton(onClick = onArticleChat, enabled = draft.currentHasContent,
                 modifier = Modifier.weight(1f)) { UiText("基于本文对话", textAlign = TextAlign.Center) }
             OutlinedButton(onClick = onNewChat, modifier = Modifier.weight(1f)) {
                 UiText("全新对话", textAlign = TextAlign.Center)
             }
         }
-        Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-            TextButton(onClick = model::clearArticle, enabled = state.article.isNotEmpty()) { UiText("清空文章") }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { leaveArticleEditor(); splitOpen = true },
+                enabled = partActionsEnabled && draft.hasContent,
+                modifier = Modifier.weight(1f).testTag("splitArticle")) {
+                Text(stringResource(if (draft.segmented) R.string.split_again else R.string.split_action))
+            }
+            if (draft.segmented) {
+                OutlinedButton(onClick = {
+                    leaveArticleEditor()
+                    restoreBusy = true
+                    scope.launch {
+                        try { model.restoreArticle(draft) }
+                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                        catch (_: ArticleSplitException) { restoreError = R.string.split_too_large }
+                        catch (_: Exception) { restoreError = R.string.split_failed }
+                        finally { restoreBusy = false }
+                    }
+                }, enabled = partActionsEnabled, modifier = Modifier.weight(1f).testTag("restoreArticle")) {
+                    Text(stringResource(R.string.split_restore))
+                }
+            } else OutlinedButton(onClick = { model.clearArticle(draft) }, enabled = state.article.isNotEmpty(),
+                modifier = Modifier.weight(1f)) { UiText("清空文章") }
         }
+        if (draft.segmented) OutlinedButton(onClick = { clearParts = true }, enabled = partActionsEnabled,
+            modifier = Modifier.fillMaxWidth()) { UiText("清空文章") }
+        restoreError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         OutlinedButton(onClick = { showPreprocessSettings = true }, modifier = Modifier.fillMaxWidth()) {
             UiText("文章预处理设置")
         }
         OutlinedButton(onClick = { preview = model.processedArticle() },
-            enabled = state.article.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+            enabled = draft.currentHasContent, modifier = Modifier.fillMaxWidth()) {
             UiText("预览处理结果")
         }
         OutlinedButton(onClick = { finalPreview = model.finalRequestPreview() },
-            enabled = state.article.isNotBlank(), modifier = Modifier.fillMaxWidth()) {
+            enabled = draft.currentHasContent, modifier = Modifier.fillMaxWidth()) {
             UiText("预览最终发送内容")
         }
         if (!active && (state.status != ReadingStatus.Idle || state.result.isNotEmpty())) {
-            OutlinedButton(onClick = { requestReading() }, enabled = state.article.isNotBlank(),
+            OutlinedButton(onClick = { requestReading() }, enabled = draft.currentHasContent,
                 modifier = Modifier.fillMaxWidth()) { UiText("重新生成") }
         }
         } }
@@ -931,6 +988,10 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             if (state.completedReport) {
                 UiText("${state.result.length} 字", style = MaterialTheme.typography.bodySmall)
             }
+        }
+        state.reportPart?.let { source ->
+            val label = if (source.session == draft.session) R.string.split_report else R.string.split_previous_report
+            Text(stringResource(label, source.index + 1, source.count), style = MaterialTheme.typography.bodySmall)
         }
         UiText(when (state.status) {
             ReadingStatus.Idle -> when (state.markdownSource) {
@@ -1157,6 +1218,16 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         text = { Text(USAGE_GUIDE_TEXT, modifier = Modifier.heightIn(max = 450.dp)
             .verticalScroll(rememberScrollState())) },
         confirmButton = { TextButton(onClick = { showUsageGuide = false }) { UiText("知道了") } })
+    if (splitOpen && !active) ArticleSplitSheet(draft, dismiss = { splitOpen = false }) { result ->
+        if (model.confirmSplit(draft, result)) {
+            splitOpen = false
+            onSplitNotice(context.getString(R.string.split_success, result.parts.size))
+        }
+    }
+    if (clearParts && !active) ConfirmModeActionDialog(context.uiString("清空文章"),
+        stringResource(R.string.split_clear_message, draft.parts.size),
+        onConfirm = { clearParts = false; leaveArticleEditor(); model.clearArticle(draft) },
+        onDismiss = { clearParts = false })
     if (confirmReplaceMarkdown) ConfirmModeActionDialog("替换当前 Markdown？",
         if (state.markdownSource == MarkdownSource.EDITED_AI)
             "当前 Markdown 已被手动修改。重新生成将替换当前内容，是否继续？"

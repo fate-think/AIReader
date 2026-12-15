@@ -13,7 +13,7 @@ class MarkdownWorkspaceTest {
 
     @Test fun manualPastePreservesOriginalMarkdownAndDoesNotBecomeAiSuccess() {
         val markdown = "# 标题\n\n```kotlin\nval a = 1\n```\n| 甲 | B |"
-        val state = ReaderState(article = "独立的文章原文。", status = ReadingStatus.Completed)
+        val state = ReaderState(document = ArticleDocument.plain("独立的文章原文。"), status = ReadingStatus.Completed)
             .withEditedMarkdown(markdown)
         assertEquals(markdown, state.result)
         assertEquals("独立的文章原文。", state.article)
@@ -47,7 +47,7 @@ class MarkdownWorkspaceTest {
     }
 
     @Test fun confirmedGenerationUsesAiStateAndPreview() {
-        val before = ReaderState(article = "原文。", result = "# 外部 Markdown",
+        val before = ReaderState(document = ArticleDocument.plain("原文。"), result = "# 外部 Markdown",
             markdownSource = MarkdownSource.MANUAL)
         val started = before.withMarkdownGenerationStarted()
         assertEquals("", started.result)
@@ -123,7 +123,7 @@ class MarkdownWorkspaceTest {
     }
 
     @Test fun clearOnlyResetsWorkspaceAndKeepsArticleAndSettings() {
-        val before = ReaderState(article = "原文。", result = "# 报告",
+        val before = ReaderState(document = ArticleDocument.plain("原文。"), result = "# 报告",
             markdownSource = MarkdownSource.MANUAL, htmlFontSizePx = 30)
         val after = before.withClearedMarkdown()
         assertEquals("", after.result)

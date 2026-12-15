@@ -13,6 +13,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -104,6 +105,46 @@ class OpenAiCompatibleClientTest {
         assertEquals("需要分析", events.filterIsInstance<ReadingEvent.Thinking>().joinToString("") { it.value })
         assertEquals("正文内容", events.filterIsInstance<ReadingEvent.Text>().joinToString("") { it.value })
         assertEquals(ReadingEvent.Finished, events.last())
+    }
+
+    @Test fun ordinaryAndSegmentedReadingSendExactlyThePreviewAndKeepTheReportOrigin() = runBlocking {
+        val mode = ReadingMode("mode", "阅读模式", "完整提示词", false)
+        val original = ArticleDocument.plain("第一段。\r\n第二段。\r\n第三段。\r\n")
+        val first = original.withSplit(ArticleSplitter.split(original.current, SplitMode.COUNT, 3))
+        val second = first.select(1)
+        assertNotEquals(first.workItemId, second.workItemId)
+        assertEquals(0, server.requestCount)
+        for (document in listOf(original, first, second)) {
+            val snapshot = ReaderState(document = document, modes = listOf(mode), selectedModeId = mode.id)
+            val preview = requireNotNull(snapshot.buildReadingPreview())
+            val sent = ArticlePreprocessor.process(document.current, snapshot.preprocessOptions)
+            assertEquals(sent, preview.processedArticle)
+            assertEquals(buildUserMessage(mode.prompt, sent), preview.userMessage)
+
+            server.enqueue(MockResponse().setBody(response("阅读报告")))
+            client.complete(config(), key, preview.userMessage).toList()
+            val body = JSONObject(server.takeRequest().body.readUtf8()).getJSONArray("messages")
+            assertEquals(1, body.length())
+            assertEquals("user", body.getJSONObject(0).getString("role"))
+            assertEquals(preview.userMessage, body.getJSONObject(0).getString("content"))
+
+            val capture = HistoryCapture.start(snapshot.article, mode, "model", "profile",
+                HistorySaveOptions(), preview.userMessage)
+            val origin = preview.followupOrigin(capture.requestId, snapshot.document)
+            val report = snapshot.withMarkdownGenerationStarted().withGeneratedMarkdown("报告", ReadingStatus.Completed)
+            val newParts = first.withSplit(ArticleSplitter.split(first.fullText(), SplitMode.COUNT, 3))
+            val switched = report.changeDocument(document, newParts)
+            assertEquals(document.source, switched.reportPart)
+            assertNotEquals(newParts.session, switched.reportPart?.session)
+            assertEquals("报告", switched.result)
+            assertEquals(document.workItemId, origin.workItemId)
+            assertEquals(sent, origin.articleSent)
+            assertEquals(mode.prompt, origin.prompt)
+            val record = requireNotNull(capture.onEvent(ReadingEvent.Finished, switched.result))
+            assertEquals(document.current, record.originalArticle)
+            assertEquals(preview.userMessage, record.finalUserMessage)
+        }
+        assertEquals(3, server.requestCount)
     }
 
     @Test fun onlyOneUserMessageContainsCompletePromptAndProcessedArticle() {

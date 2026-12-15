@@ -39,7 +39,8 @@ data class ApiSettings(
 data class ReaderState(
     val modes: List<ReadingMode> = emptyList(),
     val selectedModeId: String? = null,
-    val article: String = "",
+    val document: ArticleDocument = ArticleDocument.plain(),
+    val reportPart: ArticlePartSource? = null,
     val preprocessOptions: PreprocessOptions = PreprocessOptions(),
     val historyOptions: HistorySaveOptions = HistorySaveOptions(),
     val settings: ApiSettings = ApiSettings(),
@@ -67,14 +68,33 @@ data class ReaderState(
     val testingConnection: Boolean = false,
     val storageError: String? = null,
     val loaded: Boolean = false
-)
+) {
+    val article: String get() = document.current
+    val readingActive: Boolean get() = when (status) {
+        ReadingStatus.Loading, ReadingStatus.WaitingResponse, ReadingStatus.Thinking, ReadingStatus.WaitingForRetry,
+        ReadingStatus.Retrying, ReadingStatus.Streaming -> true
+        else -> false
+    }
+
+    internal fun changeDocument(expected: ArticleDocument, updated: ArticleDocument): ReaderState =
+        if (readingActive || document !== expected || document === updated) this else copy(document = updated)
+}
 
 data class FinalRequestPreview(
     val modeName: String,
     val prompt: String,
     val processedArticle: String,
     val userMessage: String
-)
+) {
+    fun followupOrigin(requestId: String, document: ArticleDocument) =
+        ReadingFollowupOrigin(requestId, document.workItemId, prompt, processedArticle)
+}
+
+internal fun ReaderState.buildReadingPreview(): FinalRequestPreview? {
+    val mode = modes.firstOrNull { it.id == selectedModeId } ?: return null
+    val processed = ArticlePreprocessor.process(article, preprocessOptions)
+    return FinalRequestPreview(mode.name, mode.prompt, processed, buildUserMessage(mode.prompt, processed))
+}
 
 data class ReadingFollowupOrigin(val sourceId: String, val workItemId: String,
     val prompt: String, val articleSent: String)
@@ -110,7 +130,6 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     val apiNotices = apiNoticeChannel.receiveAsFlow()
     private var selectedApiKey: String? = null
     private var readingJob: Job? = null
-    private var readingWorkItemId: String = java.util.UUID.randomUUID().toString()
     private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
     private var testJob: Job? = null
@@ -246,12 +265,45 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
         onComplete(saved)
     }
-    fun setArticle(value: String) { _state.value = _state.value.copy(article = value) }
-    fun clearArticle() {
-        if (_state.value.article.isNotEmpty()) readingWorkItemId = java.util.UUID.randomUUID().toString()
-        setArticle("")
+    fun setArticle(editorKey: Any, value: String) {
+        val current = _state.value
+        _state.value = current.copy(document = current.document.edit(editorKey, value))
     }
-    fun articleWorkItemId(): String = readingWorkItemId
+
+    // All document commits run on Main. Reject stale sheets, confirmations, IME
+    // callbacks and background merges, even if they finish after another edit.
+    private fun changeDocument(expected: ArticleDocument, updated: ArticleDocument): Boolean {
+        val current = _state.value
+        if (readingJob?.isActive == true) return false
+        val next = current.changeDocument(expected, updated)
+        if (next === current) return false
+        _state.value = next
+        return true
+    }
+
+    fun confirmSplit(expected: ArticleDocument, result: ArticleSplitResult): Boolean =
+        changeDocument(expected, expected.withSplit(result))
+
+    fun selectPart(expected: ArticleDocument, position: Int) {
+        changeDocument(expected, expected.select(position))
+    }
+
+    suspend fun restoreArticle(expected: ArticleDocument): Boolean {
+        if (!expected.segmented || _state.value.document !== expected) return false
+        val restored = withContext(Dispatchers.Default) {
+            val runtime = Runtime.getRuntime()
+            expected.restore(runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory()))
+        }
+        return changeDocument(expected, restored)
+    }
+
+    fun clearArticle(expected: ArticleDocument) {
+        if (expected.segmented) changeDocument(expected, ArticleDocument.plain())
+        else if (_state.value.document === expected) {
+            _state.value = _state.value.copy(document = ArticleDocument.plain())
+        }
+    }
+
     fun followupSource(): ReadingFollowupOrigin? = followupOrigin?.takeIf {
         _state.value.result.isNotBlank() && _state.value.markdownSource in
             setOf(MarkdownSource.AI, MarkdownSource.EDITED_AI)
@@ -298,13 +350,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun finalRequestPreview(): FinalRequestPreview? = finalRequestPreview(_state.value)
-
-    private fun finalRequestPreview(snapshot: ReaderState): FinalRequestPreview? {
-        val mode = snapshot.modes.firstOrNull { it.id == snapshot.selectedModeId } ?: return null
-        val processed = ArticlePreprocessor.process(snapshot.article, snapshot.preprocessOptions)
-        return FinalRequestPreview(mode.name, mode.prompt, processed, buildUserMessage(mode.prompt, processed))
-    }
+    fun finalRequestPreview(): FinalRequestPreview? = _state.value.buildReadingPreview()
 
     fun setMarkdown(text: String) {
         val current = _state.value
@@ -325,7 +371,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         if (!confirmedOverwrite && MarkdownWorkspace.requiresOverwriteConfirmation(
                 snapshot.result, snapshot.markdownSource)) return
         if (snapshot.article.isBlank()) { readingError("请先输入文章。"); return }
-        val request = finalRequestPreview(snapshot) ?: run { readingError("请选择有效的阅读模式。"); return }
+        val request = snapshot.buildReadingPreview() ?: run { readingError("请选择有效的阅读模式。"); return }
         val key = selectedApiKey?.takeIf { it.isNotBlank() }
             ?: run { readingError("请先为当前 API 配置填写 API Key。"); return }
         val config = try { snapshot.globalApiSettings.applyTo(configFrom(snapshot.settings)) }
@@ -337,8 +383,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val apiName = snapshot.apiProfiles.firstOrNull { it.id == snapshot.selectedApiProfileId }?.name.orEmpty()
         val historyCapture = HistoryCapture.start(snapshot.article, mode, config.modelId,
             apiName, snapshot.historyOptions, request.userMessage)
-        val origin = ReadingFollowupOrigin(historyCapture.requestId, readingWorkItemId,
-            request.prompt, request.processedArticle)
+        val origin = request.followupOrigin(historyCapture.requestId, snapshot.document)
         followupOrigin = null
         val generation = requestGeneration.next()
         accumulated = StringBuilder()
@@ -451,7 +496,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /** Replaces only the unsaved reading workspace after clipboard text has been validated. */
-    fun importClipboardArticle(text: String) {
+    fun importClipboardArticle(text: String, confirmed: ArticleDocument? = null): Boolean {
+        val draft = _state.value.document
+        if ((draft.segmented || confirmed != null) && draft !== confirmed) return false
         require(text.isNotBlank())
         requestGeneration.invalidate()
         readingCall?.cancel()
@@ -464,8 +511,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         pendingExport = null
         pendingHtmlExport = null
         followupOrigin = null
-        readingWorkItemId = java.util.UUID.randomUUID().toString()
-        _state.value = _state.value.withClearedMarkdown().copy(article = text)
+        _state.value = _state.value.withClearedMarkdown().copy(document = ArticleDocument.plain(text))
+        return true
     }
 
     fun prepareMarkdownExport(): Boolean {
