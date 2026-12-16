@@ -674,7 +674,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 ReaderPage(state, model, previewTheme,
                     onHtmlPreview = { htmlPreview = it; previewOpen = true },
                     onArticleChat = { model.state.value.document.let { chatModel.openArticle(it.workItemId, it.current) } },
-                    onSplitNotice = ::showCapsuleNotice,
+                    onArticleNotice = ::showCapsuleNotice,
                     onNewChat = chatModel::openNormal,
                     onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
                     onContextHistory = chatModel::openContextHistory,
@@ -761,7 +761,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        onHtmlPreview: (String) -> Unit,
                        onArticleChat: () -> Unit, onNewChat: () -> Unit,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
-                       onModeSelected: () -> Unit, onSplitNotice: (String) -> Unit,
+                       onModeSelected: () -> Unit, onArticleNotice: (String) -> Unit,
                        onFullscreen: () -> Unit, readerScroll: ScrollState,
                        modifier: Modifier) {
     var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
@@ -792,9 +792,13 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     val editorKey = draft.editorKey
     val focus = LocalFocusManager.current
     var splitOpen by remember(draft) { mutableStateOf(false) }
-    var clearParts by remember(draft) { mutableStateOf(false) }
-    var restoreBusy by remember(draft) { mutableStateOf(false) }
-    var restoreError by remember(draft) { mutableStateOf<Int?>(null) }
+    var pendingClear by remember { mutableStateOf<ArticleDocument?>(null) }
+    val restore = remember { ArticleRestoreFeedback() }
+    LaunchedEffect(draft, pendingClear, state.readingActive) {
+        val document = pendingClear ?: return@LaunchedEffect
+        val latest = model.state.value
+        if (document !== latest.document || latest.readingActive) pendingClear = null
+    }
     var articleField by remember(editorKey) { mutableStateOf(TextFieldValue(state.article)) }
     var contentCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var fieldBottom by remember { mutableIntStateOf(0) }
@@ -824,10 +828,17 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         model.completeHtmlExport(it)
     }
     val active = state.readingActive
-    val partActionsEnabled = !active && !restoreBusy
+    val partActionsEnabled = !active && !restore.busy && !splitOpen && pendingClear == null
     fun leaveArticleEditor() {
         focus.clearFocus(force = true)
         keyboard?.hide()
+    }
+    fun openSplit() {
+        val latest = model.state.value
+        if (!partActionsEnabled || latest.readingActive || latest.document !== draft) return
+        restore.clearError()
+        leaveArticleEditor()
+        splitOpen = true
     }
     val htmlReady = MarkdownWorkspace.canUseHtml(state.result, active)
     fun requestReading() {
@@ -930,40 +941,61 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             }) {
             UiText(if (state.status == ReadingStatus.WaitingForRetry) "取消重试" else if (active) "停止生成" else "开始阅读")
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ReaderActionRow {
             OutlinedButton(onClick = onArticleChat, enabled = draft.currentHasContent,
-                modifier = Modifier.weight(1f)) { UiText("基于本文对话", textAlign = TextAlign.Center) }
-            OutlinedButton(onClick = onNewChat, modifier = Modifier.weight(1f)) {
+                modifier = Modifier.weight(1f).fillMaxHeight().testTag("readerArticleChat")) {
+                UiText("基于本文对话", textAlign = TextAlign.Center)
+            }
+            OutlinedButton(onClick = onNewChat,
+                modifier = Modifier.weight(1f).fillMaxHeight().testTag("readerNewChat")) {
                 UiText("全新对话", textAlign = TextAlign.Center)
             }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { leaveArticleEditor(); splitOpen = true },
-                enabled = partActionsEnabled && draft.hasContent,
-                modifier = Modifier.weight(1f).testTag("splitArticle")) {
-                Text(stringResource(if (draft.segmented) R.string.split_again else R.string.split_action))
+        ReaderActionRow {
+            OutlinedButton(onClick = ::openSplit,
+                enabled = partActionsEnabled && !draft.segmented && draft.hasContent,
+                modifier = Modifier.weight(1f).fillMaxHeight().testTag("splitArticle")) {
+                Text(stringResource(R.string.split_action), textAlign = TextAlign.Center)
             }
-            if (draft.segmented) {
-                OutlinedButton(onClick = {
-                    leaveArticleEditor()
-                    restoreBusy = true
-                    scope.launch {
-                        try { model.restoreArticle(draft) }
-                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                        catch (_: ArticleSplitException) { restoreError = R.string.split_too_large }
-                        catch (_: Exception) { restoreError = R.string.split_failed }
-                        finally { restoreBusy = false }
+            OutlinedButton(onClick = {
+                val latest = model.state.value
+                val document = latest.document
+                if (!restore.busy && !splitOpen && pendingClear == null) {
+                    if (document.segmented) {
+                        if (!latest.readingActive) pendingClear = document
+                    } else if (document.current.isNotEmpty()) {
+                        restore.clearError()
+                        model.clearArticle(document)
                     }
-                }, enabled = partActionsEnabled, modifier = Modifier.weight(1f).testTag("restoreArticle")) {
-                    Text(stringResource(R.string.split_restore))
                 }
-            } else OutlinedButton(onClick = { model.clearArticle(draft) }, enabled = state.article.isNotEmpty(),
-                modifier = Modifier.weight(1f)) { UiText("清空文章") }
+            }, enabled = !restore.busy && !splitOpen && pendingClear == null &&
+                (if (draft.segmented) !active else state.article.isNotEmpty()),
+                modifier = Modifier.weight(1f).fillMaxHeight().testTag("clearArticle")) {
+                UiText("清空文章", textAlign = TextAlign.Center)
+            }
         }
-        if (draft.segmented) OutlinedButton(onClick = { clearParts = true }, enabled = partActionsEnabled,
-            modifier = Modifier.fillMaxWidth()) { UiText("清空文章") }
-        restoreError?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
-        OutlinedButton(onClick = { showPreprocessSettings = true }, modifier = Modifier.fillMaxWidth()) {
+        ReaderActionRow {
+            OutlinedButton(onClick = ::openSplit,
+                enabled = partActionsEnabled && draft.segmented && draft.hasContent,
+                modifier = Modifier.weight(1f).fillMaxHeight().testTag("resplitArticle")) {
+                Text(stringResource(R.string.split_again), textAlign = TextAlign.Center)
+            }
+            OutlinedButton(onClick = {
+                if (!restore.busy && !splitOpen && pendingClear == null) {
+                    leaveArticleEditor()
+                    scope.launch {
+                        if (restore.run { model.restoreArticle(draft) }) {
+                            onArticleNotice(context.getString(R.string.split_restore_success))
+                        }
+                    }
+                }
+            }, enabled = partActionsEnabled && draft.segmented,
+                modifier = Modifier.weight(1f).fillMaxHeight().testTag("restoreArticle")) {
+                Text(stringResource(R.string.split_restore), textAlign = TextAlign.Center)
+            }
+        }
+        OutlinedButton(onClick = { showPreprocessSettings = true },
+            modifier = Modifier.fillMaxWidth().testTag("articlePreprocessSettings")) {
             UiText("文章预处理设置")
         }
         OutlinedButton(onClick = { preview = model.processedArticle() },
@@ -978,6 +1010,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             OutlinedButton(onClick = { requestReading() }, enabled = draft.currentHasContent,
                 modifier = Modifier.fillMaxWidth()) { UiText("重新生成") }
         }
+        restore.error?.let { Text(stringResource(it), color = MaterialTheme.colorScheme.error) }
         } }
         ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1221,13 +1254,20 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     if (splitOpen && !active) ArticleSplitSheet(draft, dismiss = { splitOpen = false }) { result ->
         if (model.confirmSplit(draft, result)) {
             splitOpen = false
-            onSplitNotice(context.getString(R.string.split_success, result.parts.size))
+            onArticleNotice(context.getString(R.string.split_success, result.parts.size))
         }
     }
-    if (clearParts && !active) ConfirmModeActionDialog(context.uiString("清空文章"),
-        stringResource(R.string.split_clear_message, draft.parts.size),
-        onConfirm = { clearParts = false; leaveArticleEditor(); model.clearArticle(draft) },
-        onDismiss = { clearParts = false })
+    pendingClear?.takeIf { it === draft && !active }?.let { document ->
+        ConfirmModeActionDialog(context.uiString("清空文章"),
+            stringResource(R.string.split_clear_message, document.parts.size),
+            onConfirm = {
+                pendingClear = null
+                restore.clearError()
+                leaveArticleEditor()
+                model.clearArticle(document)
+            },
+            onDismiss = { pendingClear = null })
+    }
     if (confirmReplaceMarkdown) ConfirmModeActionDialog("替换当前 Markdown？",
         if (state.markdownSource == MarkdownSource.EDITED_AI)
             "当前 Markdown 已被手动修改。重新生成将替换当前内容，是否继续？"
@@ -1237,6 +1277,12 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
     if (confirmClearResult) ConfirmModeActionDialog("清空 Markdown？", "这会清除当前 Markdown，不影响文章和提示词。",
         onConfirm = { model.clearResult(); confirmClearResult = false },
         onDismiss = { confirmClearResult = false })
+}
+
+@Composable
+internal fun ReaderActionRow(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),
+        horizontalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
 private enum class ReaderConfigSheet { MODEL, MODE }

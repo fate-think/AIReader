@@ -2,9 +2,16 @@ package me.aireader.app
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.res.Configuration
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.lifecycle.ViewModelProvider
 import kotlinx.coroutines.runBlocking
@@ -161,6 +168,125 @@ class ReaderArticleVisibilityTest {
         ui.onNodeWithText(ui.activity.uiString("确认")).performClick()
         ui.onNodeWithTag("jumpArticlePart").assertDoesNotExist()
         ui.onNodeWithTag("splitArticle").assertIsNotEnabled()
+    }
+
+    @Test fun articleActionsKeepTheSameStructureAcrossSplitResplitAndRestore() {
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ReaderViewModel::class.java] }
+        ui.waitUntil(5000) { model.state.value.loaded }
+        val context = localizedContext(model)
+        val original = "甲。乙。丙。丁。\n".repeat(20)
+        val report = "# 保留这份阅读结果"
+        ui.runOnIdle {
+            model.setArticle(model.state.value.document.editorKey, original)
+            model.setMarkdown(report)
+        }
+        assertArticleMenu(context, segmented = false)
+        repeat(2) { cycle ->
+            confirmSplit(ui.onNodeWithTag("splitArticle"))
+            assertArticleMenu(context, segmented = true)
+            openPreprocessing(context)
+            confirmSplit(ui.onNodeWithTag("resplitArticle"), count = 3)
+            assertArticleMenu(context, segmented = true)
+            ui.onNodeWithTag("jumpArticlePart").assertTextContains("1 / 3")
+
+            ui.onNodeWithTag("restoreArticle").performScrollTo().performClick()
+            ui.waitUntil(5000) { !model.state.value.document.segmented }
+            ui.waitUntil(5000) {
+                ui.onAllNodesWithText(context.getString(R.string.split_restore_success))
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            assertArticleMenu(context, segmented = false)
+            article.assertTextContains(original)
+            markdown.assertTextContains(report)
+            if (cycle == 0) openPreprocessing(context)
+        }
+    }
+
+    @Test fun aSingleClearActionHandlesPlainTextAndAnEmptyCurrentPart() {
+        val model = ui.runOnIdle { ViewModelProvider(ui.activity)[ReaderViewModel::class.java] }
+        ui.waitUntil(5000) { model.state.value.loaded }
+        val context = localizedContext(model)
+        val clear = ui.onNodeWithTag("clearArticle")
+        ui.runOnIdle { model.setArticle(model.state.value.document.editorKey, "甲。乙。丙。丁。") }
+        clear.performScrollTo().performClick()
+        assertEquals("", model.state.value.article)
+        assertArticleMenu(context, segmented = false, hasText = false)
+
+        val edited = ui.runOnIdle {
+            model.setArticle(model.state.value.document.editorKey, "甲。乙。丙。丁。")
+            val original = model.state.value.document
+            assertTrue(model.confirmSplit(original, ArticleSplitter.split(original.current, SplitMode.COUNT, 2)))
+            model.setArticle(model.state.value.document.editorKey, "")
+            model.state.value.document
+        }
+        assertTrue(edited.parts.last().isNotBlank())
+        assertArticleMenu(context, segmented = true)
+        clear.performScrollTo().performClick()
+        ui.onNodeWithText(context.getString(R.string.split_clear_message, 2)).assertIsDisplayed()
+        ui.onNodeWithText(context.uiString("取消")).performClick()
+        assertSame(edited, model.state.value.document)
+        clear.performScrollTo().performClick()
+        ui.onNodeWithText(context.uiString("确认")).performClick()
+        ui.onNodeWithTag("jumpArticlePart").assertDoesNotExist()
+        assertEquals(listOf(""), model.state.value.document.parts)
+        assertArticleMenu(context, segmented = false, hasText = false)
+    }
+
+    private fun localizedContext(model: ReaderViewModel): android.content.Context {
+        val configuration = Configuration(ui.activity.resources.configuration)
+        val language = model.state.value.languageMode ?: LanguageMode.systemFallback(configuration.locales[0])
+        configuration.setLocale(language.locale)
+        return ui.activity.createConfigurationContext(configuration)
+    }
+
+    private fun assertArticleMenu(context: android.content.Context, segmented: Boolean, hasText: Boolean = true) {
+        val clear = ui.onNodeWithTag("clearArticle")
+        val split = ui.onNodeWithTag("splitArticle").assertTextContains(context.getString(R.string.split_action))
+        val resplit = ui.onNodeWithTag("resplitArticle").assertTextContains(context.getString(R.string.split_again))
+        val restore = ui.onNodeWithTag("restoreArticle").assertTextContains(context.getString(R.string.split_restore))
+        val preprocessLabel = context.uiString("文章预处理设置")
+        val preprocess = ui.onNodeWithTag("articlePreprocessSettings").assertTextContains(preprocessLabel)
+        ui.onAllNodes(hasClickAction() and hasText(context.uiString("清空文章"))).assertCountEquals(1)
+        ui.onAllNodes(hasClickAction() and hasText(preprocessLabel)).assertCountEquals(1)
+        if (hasText || segmented) clear.assertIsEnabled() else clear.assertIsNotEnabled()
+        if (!segmented && hasText) split.assertIsEnabled() else split.assertIsNotEnabled()
+        if (segmented && hasText) resplit.assertIsEnabled() else resplit.assertIsNotEnabled()
+        if (segmented) restore.assertIsEnabled() else restore.assertIsNotEnabled()
+        preprocess.assertIsEnabled().performScrollTo()
+        val chat = ui.onNodeWithTag("readerArticleChat")
+        val newChat = ui.onNodeWithTag("readerNewChat")
+        assertSameRow(chat, newChat)
+        assertSameRow(split, clear)
+        assertSameRow(resplit, restore)
+        assertTrue(action.getUnclippedBoundsInRoot().bottom <= chat.getUnclippedBoundsInRoot().top)
+        assertTrue(chat.getUnclippedBoundsInRoot().bottom <= split.getUnclippedBoundsInRoot().top)
+        assertTrue(split.getUnclippedBoundsInRoot().bottom <= resplit.getUnclippedBoundsInRoot().top)
+        assertTrue(resplit.getUnclippedBoundsInRoot().bottom <= preprocess.getUnclippedBoundsInRoot().top)
+        val preview = ui.onNodeWithText(context.uiString("预览处理结果"))
+        assertTrue(preprocess.getUnclippedBoundsInRoot().bottom <= preview.getUnclippedBoundsInRoot().top)
+    }
+
+    private fun assertSameRow(left: SemanticsNodeInteraction, right: SemanticsNodeInteraction) {
+        val a = left.getUnclippedBoundsInRoot()
+        val b = right.getUnclippedBoundsInRoot()
+        assertTrue("Expected equal widths: $a, $b", a.width in (b.width - 1.dp)..(b.width + 1.dp))
+        assertEquals(a.top, b.top)
+        assertEquals(a.bottom, b.bottom)
+        assertTrue(a.right < b.left)
+    }
+
+    private fun confirmSplit(entry: SemanticsNodeInteraction, count: Int = 2) {
+        entry.performScrollTo().performClick()
+        if (count != 2) ui.onNodeWithTag("articleSplitParameter").performTextReplacement(count.toString())
+        val confirm = ui.onNodeWithTag("confirmArticleSplit")
+        ui.waitUntil(5000) { !confirm.fetchSemanticsNode().config.contains(SemanticsProperties.Disabled) }
+        confirm.performClick()
+    }
+
+    private fun openPreprocessing(context: android.content.Context) {
+        ui.onNodeWithTag("articlePreprocessSettings").performScrollTo().performClick()
+        ui.onNodeWithText(context.uiString("文章预处理")).assertIsDisplayed()
+        ui.onNodeWithText(context.uiString("取消")).performClick()
     }
 
     @Test fun clipboardReplacementRequiresConfirmationForTheLatestSplitDraft() {

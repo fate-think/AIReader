@@ -64,6 +64,25 @@ class ArticleDocumentTest {
         assertEquals("保留报告", cleared.result)
     }
 
+    @Test fun restoreCommitPreservesReportAndRejectsTheOldMergeAfterAnEdit() {
+        val original = ArticleDocument.plain("甲乙丙丁戊己").split(3)
+        val report = ReaderState(document = original).withMarkdownGenerationStarted()
+            .withGeneratedMarkdown("# 旧分段报告", ReadingStatus.Completed)
+        val merged = original.restore(Long.MAX_VALUE)
+        val restored = report.changeDocument(original, merged)
+        assertEquals(original.fullText(), restored.article)
+        assertFalse(restored.document.segmented)
+        assertEquals(report.result, restored.result)
+        assertEquals(original.source, restored.reportPart)
+
+        val edited = original.select(1).edit("保留新的分段编辑")
+        val latest = report.copy(document = edited)
+        assertSame(latest, latest.changeDocument(original, merged))
+        assertEquals(listOf(original.parts.first(), "保留新的分段编辑", original.parts.last()), latest.document.parts)
+        val active = report.copy(status = ReadingStatus.Streaming)
+        assertSame(active, active.changeDocument(original, merged))
+    }
+
     @Test fun restoringLargeEditedDocumentChecksMemoryBeforeJoining() {
         val original = "甲".repeat(120_000)
         val split = ArticleDocument.plain(original).split(2)
