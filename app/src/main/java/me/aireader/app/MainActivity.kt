@@ -306,8 +306,9 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         if (!isReadingPage) model.cancelDocumentImport()
     }
     LaunchedEffect(model, uiContext) {
-        model.documentImportNotices.collect {
-            if (readerVisible()) showCapsuleNotice(uiContext.getString(R.string.document_import_success))
+        model.documentImportNotices.collect { parts ->
+            if (readerVisible()) showCapsuleNotice(if (parts > 1) uiContext.getString(R.string.doc_split_success, parts)
+                else uiContext.getString(R.string.document_import_success))
         }
     }
     fun launchDocumentPicker() {
@@ -936,10 +937,20 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                     onImportDocument()
                 }
             }, onCancel = model::cancelDocumentImport)
-        draft.documentSource?.let { ArticleDocumentSourceBar(it) }
+        draft.documentSource?.let { source ->
+            ArticleDocumentSourceBar(source, encodingEnabled = partActionsEnabled) {
+                if (!restore.busy && !splitOpen && pendingClear == null) {
+                    leaveArticleEditor()
+                    model.beginDocumentReread(draft)
+                }
+            }
+        }
         if (draft.segmented) ArticlePartControls(draft, partActionsEnabled) { position ->
             leaveArticleEditor()
             model.selectPart(draft, position)
+        }
+        if (draft.segmented && !DocumentCapacity.fitsEditor(draft.totalLength)) {
+            Text(stringResource(R.string.doc_restore_limit), style = MaterialTheme.typography.bodySmall)
         }
         key(editorKey) {
             BasicTextField(value = articleField, onValueChange = { updated ->
@@ -1026,7 +1037,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                         }
                     }
                 }
-            }, enabled = partActionsEnabled && draft.segmented,
+            }, enabled = partActionsEnabled && draft.segmented && DocumentCapacity.fitsEditor(draft.totalLength),
                 modifier = Modifier.weight(1f).fillMaxHeight().testTag("restoreArticle")) {
                 Text(stringResource(R.string.split_restore), textAlign = TextAlign.Center)
             }
@@ -1305,16 +1316,32 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             },
             onDismiss = { pendingClear = null })
     }
-    (state.documentImport as? DocumentImportState.Confirming)?.let { confirmation ->
-        val expected = confirmation.expected
-        val message = if (expected.segmented) {
-            stringResource(R.string.document_import_replace_segments, expected.parts.size)
-        } else {
-            stringResource(R.string.document_import_replace_body)
+    when (val importing = state.documentImport) {
+        is DocumentImportState.ChoosingEncoding -> DocumentEncodingSheet(importing, model::cancelDocumentImport) { selection, encoding ->
+            model.applyDocumentEncoding(importing, selection, encoding)
         }
-        ConfirmModeActionDialog(stringResource(R.string.document_import_replace_title), message,
-            onConfirm = { model.confirmDocumentImport(confirmation) }, onDismiss = model::cancelDocumentImport,
-            confirmLabel = stringResource(R.string.document_import_replace_confirm))
+        is DocumentImportState.LongDocument -> if (importing.splitting) {
+            ImportedDocumentSplitSheet(importing.prepared, model::cancelDocumentImport) { result ->
+                model.importSplitDocument(importing, result)
+            }
+        } else {
+            LongDocumentDialog(importing.prepared, onSplit = { model.splitImportedDocument(importing) },
+                onDirect = { model.importLongDocumentDirectly(importing) }, onCancel = model::cancelDocumentImport)
+        }
+        is DocumentImportState.Confirming -> {
+            val expected = importing.expected
+            val message = when {
+                importing.reread && expected.segmented -> stringResource(R.string.doc_encoding_replace_parts, expected.parts.size)
+                importing.reread -> stringResource(R.string.doc_encoding_replace_edited)
+                expected.segmented -> stringResource(R.string.document_import_replace_segments, expected.parts.size)
+                else -> stringResource(R.string.document_import_replace_body)
+            }
+            val title = if (importing.reread) R.string.doc_encoding_replace_title else R.string.document_import_replace_title
+            ConfirmModeActionDialog(stringResource(title), message,
+                onConfirm = { model.confirmDocumentImport(importing) }, onDismiss = model::cancelDocumentImport,
+                confirmLabel = stringResource(R.string.document_import_replace_confirm))
+        }
+        else -> Unit
     }
     if (confirmReplaceMarkdown) ConfirmModeActionDialog("替换当前 Markdown？",
         if (state.markdownSource == MarkdownSource.EDITED_AI)

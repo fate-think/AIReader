@@ -49,18 +49,21 @@ class ArticleDocument private constructor(
 
     fun withSplit(result: ArticleSplitResult): ArticleDocument {
         require(result.totalLength.toLong() == totalLength)
-        return ArticleDocument(result.parts, 0, totalLength, newSession(), Any(), true, result.parts.size, documentSource)
+        return fromSplit(result, documentSource)
     }
 
     // Reserve space for the merged UTF-16 text, editor layout and intermediate
     // buffers. This is a heap guard, not a device-independent TextField capacity.
     fun restore(availableHeapBytes: Long): ArticleDocument {
-        if (totalLength > availableHeapBytes / 32) throw ArticleSplitException(SplitIssue.TOO_LARGE)
+        if (!DocumentCapacity.fitsEditor(totalLength) || totalLength > availableHeapBytes / 32) throw ArticleSplitException(SplitIssue.TOO_LARGE)
         return plain(fullText(), documentSource)
     }
 
     companion object {
         private fun newSession() = UUID.randomUUID().toString()
+        internal fun fromSplit(result: ArticleSplitResult, source: DocumentSource?): ArticleDocument =
+            ArticleDocument(result.parts, 0, result.totalLength.toLong(), newSession(), Any(), true, result.parts.size, source)
+
         fun plain(text: String = "", source: DocumentSource? = null): ArticleDocument {
             val hasText = text.isNotBlank()
             return ArticleDocument(listOf(text), 0, text.length.toLong(), newSession(), Any(), hasText, if (hasText) 1 else 0, source)

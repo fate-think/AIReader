@@ -50,11 +50,11 @@ class TextDocumentReaderTest {
     }
 
     @Test fun checksDeclaredAndActualBytesAndDecodedLengthIndependently() {
-        val bytes = ByteArray(TextDocumentReader.MAX_FILE_BYTES + 1) { 'a'.code.toByte() }
+        val bytes = ByteArray(DocumentCapacity.MAX_FILE_BYTES + 1) { 'a'.code.toByte() }
         assertIssue(DocumentImportIssue.TOO_LARGE) { read(byteArrayOf(65), Long.MAX_VALUE) }
         assertIssue(DocumentImportIssue.TOO_LARGE) { read(bytes, null) }
         assertIssue(DocumentImportIssue.TOO_LARGE) { read(bytes, 1) }
-        val atLimit = "中".repeat(TextDocumentReader.MAX_TEXT_LENGTH)
+        val atLimit = "中".repeat(DocumentCapacity.MAX_TEXT_LENGTH)
         assertEquals(atLimit, read(atLimit.toByteArray()))
         assertIssue(DocumentImportIssue.TOO_LARGE) { read((atLimit + "A").toByteArray()) }
     }
@@ -70,7 +70,9 @@ class TextDocumentReaderTest {
     }
 
     private fun read(bytes: ByteArray, size: Long? = bytes.size.toLong()) =
-        ByteArrayInputStream(bytes).use { TextDocumentReader.read(it, size) }
+        ByteArrayInputStream(bytes).use {
+            DocumentDecoder.decode(TextDocumentReader.read(it, size), TextEncoding.UTF8).text
+        }
 
     private fun assertIssue(issue: DocumentImportIssue, action: () -> Unit) {
         assertEquals(issue, assertThrows(DocumentImportException::class.java) { action() }.issue)

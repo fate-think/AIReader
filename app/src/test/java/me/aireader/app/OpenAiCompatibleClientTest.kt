@@ -151,7 +151,7 @@ class OpenAiCompatibleClientTest {
         val mode = ReadingMode("mode", "阅读", "提示词", false)
         val markdown = "# 标题\r\n\r\n- **保留** [链接](relative.md)\r\n\r\n第二部分。"
         val source = DocumentSource("private-file.md", DocumentFormat.MARKDOWN, "content://test/private", "text/markdown", 84)
-        val raw = TextDocumentReader.read(markdown.byteInputStream(), null)
+        val raw = DocumentDecoder.decode(TextDocumentReader.read(markdown.byteInputStream(), null)).text
         val full = ArticleDocument.plain(raw, source)
         val split = full.withSplit(ArticleSplitter.split(raw, SplitMode.COUNT, 2)).select(1)
         assertEquals(0, server.requestCount)

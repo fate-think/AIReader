@@ -53,7 +53,7 @@ class DocumentImportTest {
             ui.onNodeWithTag("readerArticle").getUnclippedBoundsInRoot().top)
 
         select { txt }
-        awaitDocument(txt)
+        val importedTxt = awaitDocument(txt)
         awaitSuccessNotice()
         sourceBar.performScrollTo().assertIsDisplayed()
         ui.onNodeWithText("笔记.txt").assertIsDisplayed()
@@ -62,15 +62,15 @@ class DocumentImportTest {
         assertEquals("", model.state.value.result)
 
         select { markdown }
-        awaitConfirmation().let { assertSame(txt, it.expected) }
-        assertSame(txt, model.state.value.document)
+        awaitConfirmation().let { assertSame(importedTxt, it.expected) }
+        assertSame(importedTxt, model.state.value.document)
         ui.onNodeWithText(text(R.string.document_import_replace_body)).assertIsDisplayed()
         ui.onNodeWithText(localized().uiString("取消")).performClick()
-        assertSame(txt, model.state.value.document)
+        assertSame(importedTxt, model.state.value.document)
         importButton.assertIsEnabled()
 
         val split = ui.runOnIdle {
-            assertTrue(model.confirmSplit(txt, ArticleSplitter.split(txt.current, SplitMode.COUNT, 2)))
+            assertTrue(model.confirmSplit(importedTxt, ArticleSplitter.split(importedTxt.current, SplitMode.COUNT, 2)))
             model.setArticle(model.state.value.document.editorKey, "")
             model.state.value.document
         }
@@ -100,9 +100,9 @@ class DocumentImportTest {
         sourceBar.assertDoesNotExist()
 
         select { markdown }
-        awaitDocument(markdown)
+        val importedMarkdown = awaitDocument(markdown)
         ui.runOnIdle {
-            assertTrue(model.confirmSplit(markdown, ArticleSplitter.split(markdown.current, SplitMode.COUNT, 2)))
+            assertTrue(model.confirmSplit(importedMarkdown, ArticleSplitter.split(importedMarkdown.current, SplitMode.COUNT, 2)))
         }
         val clear = ui.onNodeWithTag("clearArticle")
         clear.performScrollTo().performClick()
@@ -195,19 +195,19 @@ class DocumentImportTest {
 
     @Test fun pickerCancelFailuresAndStaleReadsKeepTheLatestArticle() {
         select { txt }
-        awaitDocument(txt)
+        val importedTxt = awaitDocument(txt)
         ui.runOnIdle {
             assertTrue(model.beginDocumentSelection())
             assertFalse(model.beginDocumentSelection())
             model.completeDocumentSelection(null)
         }
-        assertSame(txt, model.state.value.document)
+        assertSame(importedTxt, model.state.value.document)
 
         for (issue in listOf(DocumentImportIssue.READ, DocumentImportIssue.ENCODING,
             DocumentImportIssue.TOO_LARGE, DocumentImportIssue.ACCESS)) {
             select { throw DocumentImportException(issue) }
             awaitFailure(issue)
-            assertSame(txt, model.state.value.document)
+            assertSame(importedTxt, model.state.value.document)
             sourceBar.assertExists()
             ui.onNodeWithTag("documentImportError").assertExists()
         }
@@ -227,16 +227,16 @@ class DocumentImportTest {
             ui.onNodeWithTag("documentImportLoading").performScrollTo().assertIsDisplayed()
             ui.onNodeWithText(localized().uiString("取消")).performClick()
             importButton.assertIsEnabled()
-            assertSame(txt, model.state.value.document)
+            assertSame(importedTxt, model.state.value.document)
         } finally {
             finishOldRead.complete(Unit)
         }
-        assertSame(txt, model.state.value.document)
+        assertSame(importedTxt, model.state.value.document)
 
         val latestRead = CompletableDeferred<Unit>()
         select { latestRead.await(); markdown }
         val edited = ui.runOnIdle {
-            model.setArticle(txt.editorKey, "读取期间修改")
+            model.setArticle(importedTxt.editorKey, "读取期间修改")
             model.state.value.document
         }
         latestRead.complete(Unit)
@@ -256,9 +256,153 @@ class DocumentImportTest {
         assertEquals(txt.documentSource?.uri, editedAgain.documentSource?.uri)
     }
 
-    private fun awaitDocument(expected: ArticleDocument) {
-        ui.waitUntil(5000) { model.state.value.document === expected }
+    @Test fun firstImportOffersManualUtf16AndPreviewsFromOriginalBytes() {
+        val content = "ASCII header\r\n\r\n第一段 UTF-16"
+        val format = DocumentFormat.TXT
+        val originalBytes = content.toByteArray(Charsets.UTF_16LE)
+        selectBytes("manual.txt", format, originalBytes)
+        ui.waitUntil(5000) { model.state.value.documentImport is DocumentImportState.ChoosingEncoding }
+        assertEquals("", model.state.value.article)
+        ui.onNodeWithTag("documentEncodingOption-UTF16_BE").performScrollTo().performClick()
+        selectEncoding(TextEncoding.UTF16_LE)
+        ui.onNodeWithTag("documentEncodingPreview").assertTextContains(content)
+        assertEquals("", model.state.value.article)
+        ui.onNodeWithTag("applyDocumentEncoding").performClick()
+        ui.waitUntil(5000) { model.state.value.document.documentSource?.encoding == TextEncoding.UTF16_LE }
+        assertEquals(content, model.state.value.article)
+    }
+
+    @Test fun rereadsSameUriAndProtectsEditedAndSplitDocuments() {
+        val context = ui.activity.applicationContext
+        val directory = File(context.cacheDir, "html_reports").apply { mkdirs() }
+        val file = File.createTempFile("encoding-test-", ".txt", directory)
+        val initial = "Initial article. Second line."
+        val changed = "中文编码变更。\r\n新的正文。"
+        try {
+            file.writeText(initial)
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            ui.runOnIdle {
+                assertTrue(model.beginDocumentSelection())
+                model.completeDocumentSelection(uri)
+            }
+            ui.waitUntil(5000) { model.state.value.article == initial }
+            val original = model.state.value.document
+            file.writeText("Changed on disk but still UTF-8")
+            openEncoding()
+            selectEncoding(TextEncoding.UTF8)
+            ui.onNodeWithTag("applyDocumentEncoding").performClick()
+            ui.waitUntil(5000) { !model.state.value.documentImport.busy }
+            assertSame(original, model.state.value.document)
+            openEncoding()
+            selectEncoding(null)
+            ui.onNodeWithTag("applyDocumentEncoding").performClick()
+            ui.waitUntil(5000) { !model.state.value.documentImport.busy }
+            assertSame(original, model.state.value.document)
+
+            val split = ui.runOnIdle {
+                assertTrue(model.confirmSplit(original, ArticleSplitter.split(initial, SplitMode.COUNT, 2)))
+                val first = model.state.value.document
+                model.setArticle(first.editorKey, "")
+                model.state.value.document
+            }
+            file.writeText(changed, java.nio.charset.Charset.forName("GB18030"))
+            openEncoding()
+            selectEncoding(TextEncoding.GB18030)
+            ui.onNodeWithTag("documentEncodingPreview").assertTextContains(changed)
+            ui.onNodeWithTag("applyDocumentEncoding").performClick()
+            assertSame(split, awaitConfirmation().expected)
+            ui.onNodeWithText(localized().uiString("取消")).performClick()
+            assertSame(split, model.state.value.document)
+
+            openEncoding()
+            selectEncoding(TextEncoding.GBK)
+            ui.onNodeWithTag("applyDocumentEncoding").performClick()
+            val confirmation = awaitConfirmation()
+            ui.onNodeWithText(text(R.string.document_import_replace_confirm)).performClick()
+            ui.waitUntil(5000) { model.state.value.document === confirmation.replacement }
+            assertEquals(changed, model.state.value.article)
+            assertEquals(TextEncoding.GBK, model.state.value.document.documentSource?.encoding)
+            assertFalse(model.state.value.document.documentSource!!.edited)
+            assertTrue(file.delete())
+            openEncoding()
+            awaitFailure(DocumentImportIssue.REREAD)
+            assertSame(confirmation.replacement, model.state.value.document)
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun aLongReportCanOnlyEnterTheEditorInSafeLosslessParts() {
+        val original = "原有文章。"
+        ui.runOnIdle { model.setArticle(model.state.value.document.editorKey, original) }
+        val long = ("# Markdown\r\n\r\n~~~\r\n" + "长正文。".repeat(500) + "\r\n~~~\r\n").repeat(72)
+        selectBytes("long.md", DocumentFormat.MARKDOWN, long.toByteArray())
+        ui.waitUntil(5000) { model.state.value.documentImport is DocumentImportState.LongDocument }
+        ui.onNodeWithTag("importFullDocument").assertDoesNotExist()
+        ui.onNodeWithTag("splitImportedDocument").performClick()
+        val confirmSplit = ui.onNodeWithTag("confirmArticleSplit")
+        ui.waitUntil(10000) { !confirmSplit.fetchSemanticsNode().config.contains(SemanticsProperties.Disabled) }
+        assertEquals(original, model.state.value.article)
+        confirmSplit.performClick()
+        val confirmation = awaitConfirmation()
+        assertEquals(original, model.state.value.article)
+        ui.onNodeWithText(text(R.string.document_import_replace_confirm)).performClick()
+        ui.waitUntil(5000) { model.state.value.document === confirmation.replacement }
+        val document = model.state.value.document
+        assertTrue(document.segmented)
+        assertEquals(0, document.index)
+        assertEquals(long, document.fullText())
+        assertTrue(document.parts.all { DocumentCapacity.fitsEditor(it.length.toLong()) })
+        assertEquals(TextEncoding.UTF8, document.documentSource?.encoding)
+        ui.onNodeWithTag("restoreArticle").assertIsNotEnabled()
+        ui.onNodeWithText(text(R.string.doc_restore_limit)).assertExists()
+        ui.onNodeWithTag("articlePreprocessSettings").assertIsEnabled()
+        ui.onAllNodesWithTag("clearArticle").assertCountEquals(1)
+        assertEquals(document.current,
+            ui.onNodeWithTag("readerArticle").fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+    }
+
+    @Test fun mediumDocumentOffersDirectImportOrCancellation() {
+        val body = "正文。".repeat(7000)
+        selectBytes("medium.txt", DocumentFormat.TXT, body.toByteArray())
+        ui.waitUntil(5000) { model.state.value.documentImport is DocumentImportState.LongDocument }
+        ui.onNodeWithTag("importFullDocument").assertIsEnabled()
+        ui.onNodeWithText(localized().uiString("取消")).performClick()
+        assertEquals("", model.state.value.article)
+
+        selectBytes("medium.txt", DocumentFormat.TXT, body.toByteArray())
+        ui.waitUntil(5000) { model.state.value.documentImport is DocumentImportState.LongDocument }
+        ui.onNodeWithTag("importFullDocument").performClick()
+        ui.waitUntil(5000) { model.state.value.article == body }
+        assertFalse(model.state.value.document.segmented)
+    }
+
+    private fun selectBytes(name: String, format: DocumentFormat, bytes: ByteArray) = ui.runOnIdle {
+        assertTrue(model.beginDocumentSelection())
+        model.completeDocumentSelection(fileUri) {
+            DocumentFile(DocumentSource(name, format, fileUri.toString(), null, bytes.size.toLong()), bytes)
+        }
+    }
+
+    private fun openEncoding() {
+        ui.onNodeWithTag("documentEncoding").performScrollTo().performClick()
+    }
+
+    private fun selectEncoding(encoding: TextEncoding?) {
+        ui.onNodeWithTag("documentEncodingOption-${encoding?.name ?: "AUTO"}").performScrollTo().performClick()
+        ui.waitUntil(5000) {
+            !ui.onNodeWithTag("applyDocumentEncoding").fetchSemanticsNode().config.contains(SemanticsProperties.Disabled)
+        }
+    }
+
+    private fun awaitDocument(expected: ArticleDocument): ArticleDocument {
+        ui.waitUntil(5000) {
+            val current = model.state.value.document
+            current.current == expected.current && current.documentSource?.displayName == expected.documentSource?.displayName &&
+                !model.state.value.documentImport.busy
+        }
         importButton.assertIsEnabled()
+        return model.state.value.document
     }
 
     private fun awaitSuccessNotice() {
@@ -279,7 +423,10 @@ class DocumentImportTest {
 
     private fun select(read: suspend (Uri) -> ArticleDocument) = ui.runOnIdle {
         assertTrue(model.beginDocumentSelection())
-        model.completeDocumentSelection(fileUri, read)
+        model.completeDocumentSelection(fileUri) { uri ->
+            val document = read(uri)
+            DocumentFile(requireNotNull(document.documentSource), document.current.toByteArray())
+        }
     }
 
     private fun imported(name: String, format: DocumentFormat) = ArticleDocument.plain(

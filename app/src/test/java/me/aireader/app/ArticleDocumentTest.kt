@@ -100,14 +100,17 @@ class ArticleDocumentTest {
     }
 
     @Test fun restoringLargeEditedDocumentChecksMemoryBeforeJoining() {
-        val original = "甲".repeat(120_000)
+        val original = "甲".repeat(60_000)
         val split = ArticleDocument.plain(original).split(2)
         assertEquals(original, split.restore(64_000_000).current)
-        val enlarged = split.edit("乙".repeat(100_000))
+        val enlarged = split.edit("乙".repeat(40_000))
         assertEquals(SplitIssue.TOO_LARGE,
             (runCatching { enlarged.restore(1_000_000) }.exceptionOrNull() as ArticleSplitException).issue)
-        assertEquals(160_000L, enlarged.totalLength)
-        assertEquals(enlarged.fullText(), enlarged.restore(64_000_000).current)
+        assertEquals(70_000L, enlarged.totalLength)
+        assertEquals(SplitIssue.TOO_LARGE,
+            (runCatching { enlarged.restore(Long.MAX_VALUE) }.exceptionOrNull() as ArticleSplitException).issue)
+        val shortened = enlarged.edit("乙".repeat(20_000))
+        assertEquals(shortened.fullText(), shortened.restore(64_000_000).current)
     }
 
     @Test fun settingsCopiesKeepTheDraftAndLoadingStatesRejectStructuralChanges() {

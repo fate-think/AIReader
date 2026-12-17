@@ -2,9 +2,6 @@ package me.aireader.app
 
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.CodingErrorAction
 import java.util.Locale
 
 enum class DocumentFormat(val label: String) {
@@ -17,11 +14,34 @@ data class DocumentSource(
     val uri: String,
     val mimeType: String?,
     val sizeBytes: Long?,
-    val encoding: String = "UTF-8",
+    val encoding: TextEncoding = TextEncoding.UTF8,
     val edited: Boolean = false
 )
 
-enum class DocumentImportIssue { UNSUPPORTED, EMPTY, ENCODING, TOO_LARGE, ACCESS, READ, CHANGED }
+enum class DocumentImportIssue {
+    UNSUPPORTED, EMPTY, ENCODING, UTF32, TOO_LARGE, ACCESS, READ, REREAD, CHANGED
+}
+
+enum class TextEncoding(val charsetName: String, val label: String = charsetName) {
+    UTF8("UTF-8"), GB18030("GB18030"), GBK("GBK"),
+    UTF16_LE("UTF-16LE", "UTF-16 LE"), UTF16_BE("UTF-16BE", "UTF-16 BE")
+}
+
+internal object DocumentCapacity {
+    const val SUGGEST_SPLIT = 20_000
+    const val MAX_EDITOR_LENGTH = 64 * 1024
+    const val MAX_TEXT_LENGTH = 2_000_000
+    const val MAX_FILE_BYTES = 8 * 1024 * 1024
+
+    fun fitsEditor(length: Long) = length in 0..MAX_EDITOR_LENGTH.toLong()
+    fun fitsDocument(length: Long) = length in 0..MAX_TEXT_LENGTH.toLong()
+    fun oversizedPart(result: ArticleSplitResult): Int? =
+        result.parts.indexOfFirst { !fitsEditor(it.length.toLong()) }.takeIf { it >= 0 }
+}
+
+internal class DocumentFile(val source: DocumentSource, val bytes: ByteArray)
+internal data class PreparedDocument(val source: DocumentSource, val text: String)
+internal data class DocumentImportTarget(val expected: ArticleDocument, val reread: Boolean = false)
 
 internal class DocumentImportException(val issue: DocumentImportIssue) : Exception()
 
@@ -29,17 +49,27 @@ sealed interface DocumentImportState {
     data object Idle : DocumentImportState
     class Selecting(internal val expected: ArticleDocument) : DocumentImportState
     data object DiscardPickerResult : DocumentImportState
-    class Loading(internal val expected: ArticleDocument) : DocumentImportState
-    class Confirming(internal val expected: ArticleDocument, internal val replacement: ArticleDocument) : DocumentImportState
+    class Loading : DocumentImportState
+    class ChoosingEncoding internal constructor(
+        internal val target: DocumentImportTarget,
+        internal val file: DocumentFile,
+        val selection: TextEncoding?,
+        val issue: DocumentImportIssue? = null
+    ) : DocumentImportState
+    class LongDocument internal constructor(
+        internal val target: DocumentImportTarget,
+        internal val prepared: PreparedDocument,
+        val splitting: Boolean = false
+    ) : DocumentImportState
+
+    class Confirming(internal val expected: ArticleDocument, internal val replacement: ArticleDocument,
+        val reread: Boolean = false) : DocumentImportState
     data class Failed(val issue: DocumentImportIssue) : DocumentImportState
 
     val busy: Boolean get() = this !is Idle && this !is Failed
 }
 
 internal object TextDocumentReader {
-    const val MAX_FILE_BYTES = 256 * 1024
-    const val MAX_TEXT_LENGTH = 64 * 1024
-
     fun format(name: String?, mimeType: String?): DocumentFormat {
         val extension = name.orEmpty().substringAfterLast('.', "").lowercase(Locale.ROOT)
         return when (extension) {
@@ -55,18 +85,18 @@ internal object TextDocumentReader {
     }
 
     fun checkSize(sizeBytes: Long?) {
-        if (sizeBytes != null && sizeBytes > MAX_FILE_BYTES) {
+        if (sizeBytes != null && sizeBytes > DocumentCapacity.MAX_FILE_BYTES) {
             throw DocumentImportException(DocumentImportIssue.TOO_LARGE)
         }
     }
 
-    fun read(input: InputStream, sizeBytes: Long?, checkCancelled: () -> Unit = {}): String {
+    fun read(input: InputStream, sizeBytes: Long?, checkCancelled: () -> Unit = {}): ByteArray {
         checkSize(sizeBytes)
         val output = ByteArrayOutputStream()
         val buffer = ByteArray(8192)
         while (true) {
             checkCancelled()
-            val remaining = MAX_FILE_BYTES - output.size()
+            val remaining = DocumentCapacity.MAX_FILE_BYTES - output.size()
             val count = input.read(buffer, 0, minOf(buffer.size, remaining + 1))
             if (count == -1) break
             if (count == 0) throw DocumentImportException(DocumentImportIssue.READ)
@@ -74,24 +104,6 @@ internal object TextDocumentReader {
             output.write(buffer, 0, count)
         }
         checkCancelled()
-        val bytes = output.toByteArray()
-        val start = if (bytes.size >= 3 && bytes[0] == 0xef.toByte() &&
-            bytes[1] == 0xbb.toByte() && bytes[2] == 0xbf.toByte()) 3 else 0
-        val text = try {
-            Charsets.UTF_8.newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT)
-                .onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes, start, bytes.size - start))
-        } catch (_: CharacterCodingException) {
-            throw DocumentImportException(DocumentImportIssue.ENCODING)
-        }
-        if (text.length > MAX_TEXT_LENGTH) throw DocumentImportException(DocumentImportIssue.TOO_LARGE)
-        if (text.startsWith("%PDF-") || text.startsWith("{\\rtf") ||
-            text.any { it.isISOControl() && it !in "\t\r\n\u000C\u0085" }) {
-            throw DocumentImportException(DocumentImportIssue.UNSUPPORTED)
-        }
-        if (text.isBlank()) throw DocumentImportException(DocumentImportIssue.EMPTY)
-        checkCancelled()
-        return text.toString()
+        return output.toByteArray()
     }
 }

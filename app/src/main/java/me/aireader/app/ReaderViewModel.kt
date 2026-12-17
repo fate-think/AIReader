@@ -8,6 +8,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -134,7 +135,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var readingJob: Job? = null
     private var documentImportJob: Job? = null
     private val documentReader = SafDocumentReader(context.contentResolver)
-    private val documentImportNoticeChannel = Channel<Unit>(Channel.CONFLATED)
+    private val documentImportNoticeChannel = Channel<Int>(Channel.CONFLATED)
     internal val documentImportNotices = documentImportNoticeChannel.receiveAsFlow()
     private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
@@ -288,7 +289,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun confirmSplit(expected: ArticleDocument, result: ArticleSplitResult): Boolean =
-        changeDocument(expected, expected.withSplit(result))
+        DocumentCapacity.fitsDocument(expected.totalLength) && DocumentCapacity.oversizedPart(result) == null &&
+            changeDocument(expected, expected.withSplit(result))
 
     fun selectPart(expected: ArticleDocument, position: Int) {
         changeDocument(expected, expected.select(position))
@@ -515,7 +517,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> ArticleDocument = documentReader::read) {
+    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile = documentReader::read) {
         val selection = _state.value.documentImport
         if (selection === DocumentImportState.DiscardPickerResult) {
             updateDocumentImport(DocumentImportState.Idle)
@@ -526,34 +528,136 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             updateDocumentImport(DocumentImportState.Idle)
             return
         }
-        val loading = DocumentImportState.Loading(selection.expected)
+        val target = DocumentImportTarget(selection.expected)
+        loadDocument(target) {
+            val file = read(uri)
+            try {
+                nextDocumentStep(target, decodeDocument(file, null))
+            } catch (failure: DocumentImportException) {
+                if (failure.issue != DocumentImportIssue.ENCODING) throw failure
+                DocumentImportState.ChoosingEncoding(target, file, null, failure.issue)
+            }
+        }
+    }
+
+    internal fun beginDocumentReread(expected: ArticleDocument, read: suspend (Uri) -> DocumentFile = documentReader::read) {
+        val source = expected.documentSource ?: return
+        if (_state.value.documentImport.busy || !canCommitDocumentImport(expected)) return
+        val target = DocumentImportTarget(expected, reread = true)
+        loadDocument(target) {
+            val file = read(Uri.parse(source.uri))
+            DocumentImportState.ChoosingEncoding(target, file, source.encoding)
+        }
+    }
+
+    internal fun applyDocumentEncoding(choice: DocumentImportState.ChoosingEncoding, selection: TextEncoding?,
+                                       previewEncoding: TextEncoding) {
+        if (_state.value.documentImport !== choice) return
+        val target = choice.target
+        if (!canCommitDocumentImport(target.expected)) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+            return
+        }
+        if (target.reread && target.expected.documentSource?.encoding == selection) {
+            updateDocumentImport(DocumentImportState.Idle)
+            return
+        }
+        loadDocument(target) {
+            try {
+                val decoded = decodeDocument(choice.file, selection)
+                if (decoded.source.encoding != previewEncoding) {
+                    DocumentImportState.ChoosingEncoding(target, choice.file, decoded.source.encoding,
+                        DocumentImportIssue.CHANGED)
+                } else if (target.reread && target.expected.documentSource?.encoding == decoded.source.encoding) {
+                    DocumentImportState.Idle
+                } else {
+                    nextDocumentStep(target, decoded)
+                }
+            } catch (failure: DocumentImportException) {
+                if (failure.issue != DocumentImportIssue.ENCODING) throw failure
+                DocumentImportState.ChoosingEncoding(target, choice.file, selection, failure.issue)
+            }
+        }
+    }
+
+    private suspend fun decodeDocument(file: DocumentFile, selection: TextEncoding?): PreparedDocument =
+        withContext(Dispatchers.Default) {
+            val decoded = DocumentDecoder.decode(file.bytes, selection) { ensureActive() }
+            PreparedDocument(file.source.copy(encoding = decoded.encoding, edited = false), decoded.text)
+        }
+
+    private fun nextDocumentStep(target: DocumentImportTarget, prepared: PreparedDocument): DocumentImportState =
+        if (prepared.text.length > DocumentCapacity.SUGGEST_SPLIT) {
+            DocumentImportState.LongDocument(target, prepared)
+        } else {
+            DocumentImportState.Confirming(target.expected,
+                ArticleDocument.plain(prepared.text, prepared.source), target.reread)
+        }
+
+    private fun loadDocument(target: DocumentImportTarget, prepare: suspend () -> DocumentImportState) {
+        val loading = DocumentImportState.Loading()
         updateDocumentImport(loading)
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             try {
-                val replacement = read(uri)
+                val next = prepare()
                 if (_state.value.documentImport !== loading) return@launch
-                if (!canCommitDocumentImport(loading.expected)) {
+                if (!canCommitDocumentImport(target.expected)) {
                     updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
-                } else if (loading.expected.segmented || loading.expected.current.isNotEmpty()) {
-                    updateDocumentImport(DocumentImportState.Confirming(loading.expected, replacement))
+                } else if (next is DocumentImportState.Confirming) {
+                    offerDocumentReplacement(target, next.replacement)
                 } else {
-                    commitDocumentImport(loading.expected, replacement)
+                    updateDocumentImport(next)
                 }
             } catch (cancelled: CancellationException) {
                 if (_state.value.documentImport === loading) updateDocumentImport(DocumentImportState.Idle)
                 throw cancelled
             } catch (failure: Exception) {
                 if (_state.value.documentImport !== loading) return@launch
-                val issue = when (failure) {
-                    is DocumentImportException -> failure.issue
-                    is SecurityException -> DocumentImportIssue.ACCESS
+                val issue = when {
+                    failure is DocumentImportException && !(target.reread &&
+                        failure.issue in setOf(DocumentImportIssue.ACCESS, DocumentImportIssue.READ)) -> failure.issue
+                    target.reread -> DocumentImportIssue.REREAD
+                    failure is SecurityException -> DocumentImportIssue.ACCESS
                     else -> DocumentImportIssue.READ
                 }
                 updateDocumentImport(DocumentImportState.Failed(issue))
+            } finally {
+                if (documentImportJob === coroutineContext[Job]) documentImportJob = null
             }
         }
         documentImportJob = job
         job.start()
+    }
+
+    internal fun splitImportedDocument(pending: DocumentImportState.LongDocument) {
+        if (_state.value.documentImport === pending && !pending.splitting) {
+            updateDocumentImport(DocumentImportState.LongDocument(pending.target, pending.prepared, splitting = true))
+        }
+    }
+
+    internal fun importLongDocumentDirectly(pending: DocumentImportState.LongDocument) {
+        if (_state.value.documentImport !== pending || pending.splitting ||
+            !DocumentCapacity.fitsEditor(pending.prepared.text.length.toLong())) return
+        offerDocumentReplacement(pending.target, ArticleDocument.plain(pending.prepared.text, pending.prepared.source))
+    }
+
+    internal fun importSplitDocument(pending: DocumentImportState.LongDocument, split: ArticleSplitResult) {
+        if (_state.value.documentImport !== pending || !pending.splitting ||
+            split.totalLength != pending.prepared.text.length || DocumentCapacity.oversizedPart(split) != null) return
+        offerDocumentReplacement(pending.target, ArticleDocument.fromSplit(split, pending.prepared.source))
+    }
+
+    private fun offerDocumentReplacement(target: DocumentImportTarget, replacement: ArticleDocument) {
+        val expected = target.expected
+        val hasEditsToReplace = if (target.reread) expected.documentSource?.edited == true
+            else expected.current.isNotEmpty()
+        if (!canCommitDocumentImport(expected)) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+        } else if (expected.segmented || hasEditsToReplace) {
+            updateDocumentImport(DocumentImportState.Confirming(expected, replacement, target.reread))
+        } else {
+            commitDocumentImport(expected, replacement)
+        }
     }
 
     internal fun confirmDocumentImport(confirmation: DocumentImportState.Confirming) {
@@ -585,7 +689,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         replaceReadingWorkspace(replacement)
-        documentImportNoticeChannel.trySend(Unit)
+        documentImportNoticeChannel.trySend(replacement.parts.size)
     }
 
     private fun updateDocumentImport(importState: DocumentImportState) {

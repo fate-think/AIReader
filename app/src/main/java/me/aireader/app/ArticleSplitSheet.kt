@@ -35,10 +35,26 @@ private val SplitIssue.label: Int get() = when (this) {
     SplitIssue.TOO_LARGE -> R.string.split_too_large
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ArticleSplitSheet(document: ArticleDocument, dismiss: () -> Unit, confirm: (ArticleSplitResult) -> Unit) {
-    var mode by remember { mutableStateOf(SplitMode.COUNT) }
+    SplitSettingsSheet(document, document.totalLength, readText = document::fullText,
+        dismiss = dismiss, confirm = confirm)
+}
+
+@Composable
+internal fun ImportedDocumentSplitSheet(prepared: PreparedDocument, dismiss: () -> Unit,
+                                       confirm: (ArticleSplitResult) -> Unit) {
+    SplitSettingsSheet(prepared, prepared.text.length.toLong(), readText = { prepared.text },
+        importedName = prepared.source.displayName ?: stringResource(R.string.document_import_untitled),
+        dismiss = dismiss, confirm = confirm)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SplitSettingsSheet(source: Any, length: Long, readText: () -> String,
+                               importedName: String? = null, dismiss: () -> Unit,
+                               confirm: (ArticleSplitResult) -> Unit) {
+    var mode by remember(source) { mutableStateOf(if (importedName == null) SplitMode.COUNT else SplitMode.TARGET_LENGTH) }
     var count by remember { mutableStateOf("2") }
     var target by remember { mutableStateOf("10000") }
     val previewMode = mode
@@ -50,17 +66,20 @@ internal fun ArticleSplitSheet(document: ArticleDocument, dismiss: () -> Unit, c
     }
 
     // Each parameter set owns a fresh result slot, including during debounce.
-    var preview by remember(document, mode, input) { mutableStateOf<ArticleSplitResult?>(null) }
-    var errorLabel by remember(document, mode, input) { mutableStateOf<Int?>(null) }
-    var full by remember(document) { mutableStateOf<String?>(null) }
-    var mergeError by remember(document) { mutableStateOf<Int?>(null) }
-    LaunchedEffect(document) {
-        try { full = withContext(Dispatchers.Default) { document.fullText() } }
+    var preview by remember(source, mode, input) { mutableStateOf<ArticleSplitResult?>(null) }
+    var errorLabel by remember(source, mode, input) { mutableStateOf<Int?>(null) }
+    var full by remember(source) { mutableStateOf<String?>(null) }
+    var mergeError by remember(source) { mutableStateOf<Int?>(null) }
+    LaunchedEffect(source) {
+        try {
+            if (!DocumentCapacity.fitsDocument(length)) throw ArticleSplitException(SplitIssue.TOO_LARGE)
+            full = withContext(Dispatchers.Default) { readText() }
+        }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (error: ArticleSplitException) { mergeError = error.issue.label }
         catch (_: Exception) { mergeError = R.string.split_failed }
     }
-    LaunchedEffect(document, full, mode, input) {
+    LaunchedEffect(source, full, mode, input) {
         val value = input.toIntOrNull()
         if (value == null || value <= 0) { errorLabel = R.string.split_invalid_number; return@LaunchedEffect }
         val text = full ?: return@LaunchedEffect
@@ -73,13 +92,16 @@ internal fun ArticleSplitSheet(document: ArticleDocument, dismiss: () -> Unit, c
         catch (error: ArticleSplitException) { errorLabel = error.issue.label }
         catch (_: Exception) { errorLabel = R.string.split_failed }
     }
+    val oversized = remember(preview) { preview?.let(DocumentCapacity::oversizedPart) }
     val height = LocalConfiguration.current.screenHeightDp.dp
     ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(stringResource(R.string.split_action), style = MaterialTheme.typography.titleLarge)
-                Text(stringResource(R.string.split_total, document.totalLength))
+                Text(stringResource(if (importedName == null) R.string.split_action else R.string.doc_large_split),
+                    style = MaterialTheme.typography.titleLarge)
+                importedName?.let { Text(it, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) }
+                Text(stringResource(R.string.split_total, length))
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     SplitMode.entries.forEachIndexed { index, item ->
                         SegmentedButton(selected = mode == item, onClick = { mode = item },
@@ -119,18 +141,22 @@ internal fun ArticleSplitSheet(document: ArticleDocument, dismiss: () -> Unit, c
                     else -> {
                         Text(stringResource(R.string.split_preview, result.parts.size), style = MaterialTheme.typography.titleMedium)
                         if (result.dividedStructure) Text(stringResource(R.string.split_structure_note))
+                        oversized?.let { index ->
+                            Text(stringResource(R.string.doc_part_limit, index + 1, result.parts[index].length,
+                                DocumentCapacity.MAX_EDITOR_LENGTH), color = MaterialTheme.colorScheme.error)
+                        }
                         LazyColumn(Modifier.fillMaxWidth().heightIn(max = height * 0.32f)) {
                             items(result.parts.size) { i -> PartLabel(i, result.parts[i].length) }
                         }
                     }
                 }
             }
-            Button(enabled = preview != null, modifier = Modifier.fillMaxWidth().testTag("confirmArticleSplit"),
+            Button(enabled = preview != null && oversized == null, modifier = Modifier.fillMaxWidth().testTag("confirmArticleSplit"),
                 onClick = {
                     val currentInput = if (mode == SplitMode.COUNT) count else target
-                    if (currentInput == input && mode == previewMode)
+                    if (currentInput == input && mode == previewMode && oversized == null)
                         preview?.let(confirm)
-                }) { Text(stringResource(R.string.split_confirm)) }
+                }) { Text(stringResource(if (importedName == null) R.string.split_confirm else R.string.doc_large_confirm)) }
         }
     }
 }

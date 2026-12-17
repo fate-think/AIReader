@@ -13,7 +13,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 
 internal class SafDocumentReader(private val resolver: ContentResolver) {
-    suspend fun read(uri: Uri): ArticleDocument = coroutineScope {
+    suspend fun read(uri: Uri): DocumentFile = coroutineScope {
         if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
             throw DocumentImportException(DocumentImportIssue.ACCESS)
         }
@@ -46,12 +46,12 @@ internal class SafDocumentReader(private val resolver: ContentResolver) {
                 TextDocumentReader.checkSize(size)
                 val file = resolver.openAssetFileDescriptor(uri, "r", signal)
                     ?: throw DocumentImportException(DocumentImportIssue.READ)
-                val text = file.use { asset ->
+                val bytes = file.use { asset ->
                     asset.createInputStream().use { input ->
                         TextDocumentReader.read(input, size) { coroutineContext.ensureActive() }
                     }
                 }
-                ArticleDocument.plain(text, DocumentSource(name, format, uri.toString(), mimeType, size))
+                DocumentFile(DocumentSource(name, format, uri.toString(), mimeType, bytes.size.toLong()), bytes)
             }
         } finally {
             cancelProvider.cancel()
