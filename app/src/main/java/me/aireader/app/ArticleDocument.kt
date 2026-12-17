@@ -12,7 +12,8 @@ class ArticleDocument private constructor(
     val session: String,
     val editorKey: Any,
     val currentHasContent: Boolean,
-    private val nonBlankParts: Int
+    private val nonBlankParts: Int,
+    val documentSource: DocumentSource?
 ) {
     val current: String get() = parts[index]
     val hasContent: Boolean get() = nonBlankParts > 0
@@ -32,13 +33,13 @@ class ArticleDocument private constructor(
             else -> nonBlankParts - 1
         }
         return ArticleDocument(updated, index, totalLength - current.length + text.length,
-            session, editorKey, hasText, count)
+            session, editorKey, hasText, count, documentSource?.copy(edited = true))
     }
 
     fun select(position: Int): ArticleDocument {
         if (position !in parts.indices || position == index) return this
         val hasText = nonBlankParts == parts.size || (hasContent && parts[position].isNotBlank())
-        return ArticleDocument(parts, position, totalLength, session, Any(), hasText, nonBlankParts)
+        return ArticleDocument(parts, position, totalLength, session, Any(), hasText, nonBlankParts, documentSource)
     }
 
     fun fullText(): String {
@@ -48,21 +49,21 @@ class ArticleDocument private constructor(
 
     fun withSplit(result: ArticleSplitResult): ArticleDocument {
         require(result.totalLength.toLong() == totalLength)
-        return ArticleDocument(result.parts, 0, totalLength, newSession(), Any(), true, result.parts.size)
+        return ArticleDocument(result.parts, 0, totalLength, newSession(), Any(), true, result.parts.size, documentSource)
     }
 
     // Reserve space for the merged UTF-16 text, editor layout and intermediate
     // buffers. This is a heap guard, not a device-independent TextField capacity.
     fun restore(availableHeapBytes: Long): ArticleDocument {
         if (totalLength > availableHeapBytes / 32) throw ArticleSplitException(SplitIssue.TOO_LARGE)
-        return plain(fullText())
+        return plain(fullText(), documentSource)
     }
 
     companion object {
         private fun newSession() = UUID.randomUUID().toString()
-        fun plain(text: String = ""): ArticleDocument {
+        fun plain(text: String = "", source: DocumentSource? = null): ArticleDocument {
             val hasText = text.isNotBlank()
-            return ArticleDocument(listOf(text), 0, text.length.toLong(), newSession(), Any(), hasText, if (hasText) 1 else 0)
+            return ArticleDocument(listOf(text), 0, text.length.toLong(), newSession(), Any(), hasText, if (hasText) 1 else 0, source)
         }
     }
 }

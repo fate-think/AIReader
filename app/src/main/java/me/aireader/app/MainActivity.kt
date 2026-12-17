@@ -291,6 +291,35 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     fun showQuickReadNotice(message: String) {
         promptActionScope.launch { snackbarHostState.showSnackbar(uiContext.uiString(message)) }
     }
+    fun readerVisible() = page == BottomTab.READING.index && chatState.workspace == null &&
+        !previewOpen && !markdownFullscreen && historyPreviewMarkdown == null
+    val isReadingPage = readerVisible()
+    val openDocument = remember { object : ActivityResultContracts.OpenDocument() {
+        override fun createIntent(context: android.content.Context, input: Array<String>): Intent =
+            super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
+    } }
+    val documentPicker = rememberLauncherForActivityResult(openDocument) { uri ->
+        if (!readerVisible()) model.cancelDocumentImport()
+        model.completeDocumentSelection(uri)
+    }
+    LaunchedEffect(isReadingPage) {
+        if (!isReadingPage) model.cancelDocumentImport()
+    }
+    LaunchedEffect(model, uiContext) {
+        model.documentImportNotices.collect {
+            if (readerVisible()) showCapsuleNotice(uiContext.getString(R.string.document_import_success))
+        }
+    }
+    fun launchDocumentPicker() {
+        if (!model.beginDocumentSelection()) return
+        try {
+            documentPicker.launch(arrayOf("text/*", "application/octet-stream"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            model.failDocumentSelection()
+        } catch (_: SecurityException) {
+            model.failDocumentSelection()
+        }
+    }
     var clipboardReplacement by remember { mutableStateOf<Pair<ArticleDocument, String>?>(null) }
     fun finishClipboardImport(text: String, confirmed: ArticleDocument? = null) {
         if (!model.importClipboardArticle(text, confirmed)) {
@@ -549,6 +578,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
             !(page == BottomTab.SETTINGS.index && settingsDestination == SettingsDestination.API_EDIT)) NavigationBar {
             BottomTab.entries.forEach { tab ->
                 NavigationBarItem(selected = page == tab.index, onClick = {
+                    if (tab != BottomTab.READING) model.cancelDocumentImport()
                     if (tab == BottomTab.PROMPTS && page != BottomTab.PROMPTS.index)
                         promptCategory = PromptCategory.CUSTOM
                     page = tab.index
@@ -675,6 +705,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     onHtmlPreview = { htmlPreview = it; previewOpen = true },
                     onArticleChat = { model.state.value.document.let { chatModel.openArticle(it.workItemId, it.current) } },
                     onArticleNotice = ::showCapsuleNotice,
+                    onImportDocument = ::launchDocumentPicker,
                     onNewChat = chatModel::openNormal,
                     onFollowup = { model.followupSource()?.let { chatModel.openFollowup(it, state.result) } },
                     onContextHistory = chatModel::openContextHistory,
@@ -762,6 +793,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        onArticleChat: () -> Unit, onNewChat: () -> Unit,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
                        onModeSelected: () -> Unit, onArticleNotice: (String) -> Unit,
+                       onImportDocument: () -> Unit,
                        onFullscreen: () -> Unit, readerScroll: ScrollState,
                        modifier: Modifier) {
     var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
@@ -828,14 +860,15 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         model.completeHtmlExport(it)
     }
     val active = state.readingActive
-    val partActionsEnabled = !active && !restore.busy && !splitOpen && pendingClear == null
+    val partActionsEnabled = !active && !restore.busy && !splitOpen && pendingClear == null &&
+        !state.documentImport.busy
     fun leaveArticleEditor() {
         focus.clearFocus(force = true)
         keyboard?.hide()
     }
     fun openSplit() {
         val latest = model.state.value
-        if (!partActionsEnabled || latest.readingActive || latest.document !== draft) return
+        if (!partActionsEnabled || latest.readingActive || latest.documentImport.busy || latest.document !== draft) return
         restore.clearError()
         leaveArticleEditor()
         splitOpen = true
@@ -896,10 +929,14 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         }
         ElevatedCard(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-            UiText("文章内容", style = MaterialTheme.typography.titleMedium)
-            UiText("${state.article.length} 字", style = MaterialTheme.typography.bodySmall)
-        }
+        ArticleImportHeader(state.article.length, partActionsEnabled, state.documentImport,
+            onImport = {
+                if (!restore.busy && !splitOpen && pendingClear == null) {
+                    leaveArticleEditor()
+                    onImportDocument()
+                }
+            }, onCancel = model::cancelDocumentImport)
+        draft.documentSource?.let { ArticleDocumentSourceBar(it) }
         if (draft.segmented) ArticlePartControls(draft, partActionsEnabled) { position ->
             leaveArticleEditor()
             model.selectPart(draft, position)
@@ -929,7 +966,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                     enabled = true, singleLine = false,
                     visualTransformation = VisualTransformation.None,
                     interactionSource = articleInteraction,
-                    placeholder = { UiText("在这里粘贴文章") }
+                    placeholder = { Text(stringResource(R.string.document_import_placeholder)) }
                 ) })
         }
         Button(onClick = { if (active) model.stopReading() else requestReading() },
@@ -963,13 +1000,13 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 if (!restore.busy && !splitOpen && pendingClear == null) {
                     if (document.segmented) {
                         if (!latest.readingActive) pendingClear = document
-                    } else if (document.current.isNotEmpty()) {
+                    } else if (document.current.isNotEmpty() || document.documentSource != null) {
                         restore.clearError()
                         model.clearArticle(document)
                     }
                 }
             }, enabled = !restore.busy && !splitOpen && pendingClear == null &&
-                (if (draft.segmented) !active else state.article.isNotEmpty()),
+                (if (draft.segmented) !active else state.article.isNotEmpty() || draft.documentSource != null),
                 modifier = Modifier.weight(1f).fillMaxHeight().testTag("clearArticle")) {
                 UiText("清空文章", textAlign = TextAlign.Center)
             }
@@ -981,7 +1018,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 Text(stringResource(R.string.split_again), textAlign = TextAlign.Center)
             }
             OutlinedButton(onClick = {
-                if (!restore.busy && !splitOpen && pendingClear == null) {
+                if (!restore.busy && !splitOpen && pendingClear == null && !model.state.value.documentImport.busy) {
                     leaveArticleEditor()
                     scope.launch {
                         if (restore.run { model.restoreArticle(draft) }) {
@@ -1268,6 +1305,17 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
             },
             onDismiss = { pendingClear = null })
     }
+    (state.documentImport as? DocumentImportState.Confirming)?.let { confirmation ->
+        val expected = confirmation.expected
+        val message = if (expected.segmented) {
+            stringResource(R.string.document_import_replace_segments, expected.parts.size)
+        } else {
+            stringResource(R.string.document_import_replace_body)
+        }
+        ConfirmModeActionDialog(stringResource(R.string.document_import_replace_title), message,
+            onConfirm = { model.confirmDocumentImport(confirmation) }, onDismiss = model::cancelDocumentImport,
+            confirmLabel = stringResource(R.string.document_import_replace_confirm))
+    }
     if (confirmReplaceMarkdown) ConfirmModeActionDialog("替换当前 Markdown？",
         if (state.markdownSource == MarkdownSource.EDITED_AI)
             "当前 Markdown 已被手动修改。重新生成将替换当前内容，是否继续？"
@@ -1487,9 +1535,10 @@ private fun ModesPage(state: ReaderState,
 
 @Composable
 internal fun ConfirmModeActionDialog(title: String, message: String,
-                                    onConfirm: () -> Unit, onDismiss: () -> Unit) {
+                                    onConfirm: () -> Unit, onDismiss: () -> Unit,
+                                    confirmLabel: String = "确认") {
     AlertDialog(onDismissRequest = onDismiss, title = { UiText(title) }, text = { UiText(message) },
-        confirmButton = { TextButton(onClick = onConfirm) { UiText("确认") } },
+        confirmButton = { TextButton(onClick = onConfirm) { UiText(confirmLabel) } },
         dismissButton = { TextButton(onClick = onDismiss) { UiText("取消") } })
 }
 

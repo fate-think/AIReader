@@ -147,6 +147,32 @@ class OpenAiCompatibleClientTest {
         assertEquals(3, server.requestCount)
     }
 
+    @Test fun importedMarkdownUsesTheExistingRequestAndNeverSendsSourceMetadata() = runBlocking {
+        val mode = ReadingMode("mode", "阅读", "提示词", false)
+        val markdown = "# 标题\r\n\r\n- **保留** [链接](relative.md)\r\n\r\n第二部分。"
+        val source = DocumentSource("private-file.md", DocumentFormat.MARKDOWN, "content://test/private", "text/markdown", 84)
+        val raw = TextDocumentReader.read(markdown.byteInputStream(), null)
+        val full = ArticleDocument.plain(raw, source)
+        val split = full.withSplit(ArticleSplitter.split(raw, SplitMode.COUNT, 2)).select(1)
+        assertEquals(0, server.requestCount)
+        for (document in listOf(full, split)) {
+            val reader = ReaderState(document = document, modes = listOf(mode), selectedModeId = mode.id,
+                preprocessOptions = PreprocessOptions(enabled = false))
+            val rawPreview = requireNotNull(reader.buildReadingPreview())
+            assertEquals(document.current, rawPreview.processedArticle)
+            val enabled = PreprocessOptions(enabled = true)
+            assertEquals(ArticlePreprocessor.process(document.current, enabled),
+                reader.copy(preprocessOptions = enabled).buildReadingPreview()?.processedArticle)
+            server.enqueue(MockResponse().setBody(response("已读")))
+            client.complete(config(), key, rawPreview.userMessage).toList()
+            val content = JSONObject(server.takeRequest().body.readUtf8()).getJSONArray("messages")
+                .getJSONObject(0).getString("content")
+            assertEquals(buildUserMessage(mode.prompt, document.current), content)
+            assertFalse(content.contains(source.uri))
+            assertFalse(content.contains(source.displayName!!))
+        }
+    }
+
     @Test fun onlyOneUserMessageContainsCompletePromptAndProcessedArticle() {
         val processed = ArticlePreprocessor.process("甲。\n乙。", PreprocessOptions(paraOnce = 3))
         val message = buildUserMessage("完整提示词\n", processed)

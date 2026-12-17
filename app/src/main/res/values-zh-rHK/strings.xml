@@ -395,4 +395,24 @@
     <string name="split_insufficient">可獨立切分的內容不足，請減少份數或增加目標字數。</string>
     <string name="split_too_large">合併正文過大，請繼續分段閱讀。</string>
     <string name="split_failed">處理未完成，文章已保留。請重試。</string>
+    <string name="document_import_action">匯入文件</string>
+    <string name="document_import_placeholder">請輸入或貼上文章內容，亦可匯入本機文件。</string>
+    <string name="document_import_loading">正在匯入文件…</string>
+    <string name="document_import_success">文件已匯入</string>
+    <string name="document_import_untitled">未命名文件</string>
+    <string name="document_import_edited">已編輯</string>
+    <string name="document_import_markdown_preserved">保留 Markdown 格式</string>
+    <string name="document_import_status">已匯入文件</string>
+    <string name="document_import_encoding">編碼：%1$s</string>
+    <string name="document_import_replace_title">替換目前文章？</string>
+    <string name="document_import_replace_body">匯入新文件將替換目前文章內容。</string>
+    <string name="document_import_replace_segments">目前文章已切分為 %1$d 份。匯入新文件將替換全部分段及其編輯內容。</string>
+    <string name="document_import_replace_confirm">確認替換</string>
+    <string name="document_import_unsupported">不支援此文件格式。請選擇 TXT 或 Markdown 文件。</string>
+    <string name="document_import_empty">文件沒有可匯入的正文。</string>
+    <string name="document_import_invalid_utf8">無法使用 UTF-8 讀取此文件。</string>
+    <string name="document_import_too_large">文件內容過大，請選擇較小的文件。</string>
+    <string name="document_import_access">無法存取原始檔案，請重新選擇。</string>
+    <string name="document_import_read_failed">無法讀取文件，請重新選擇。</string>
+    <string name="document_import_changed">文件匯入未完成，請重試。</string>
 </resources>

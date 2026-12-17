@@ -83,6 +83,22 @@ class ArticleDocumentTest {
         assertSame(active, active.changeDocument(original, merged))
     }
 
+    @Test fun fileSourceSurvivesStructureChangesAndTracksActualEdits() {
+        for (format in DocumentFormat.entries) {
+            val source = DocumentSource("notes.${format.label.lowercase()}", format, "content://test/notes", null, null)
+            val imported = ArticleDocument.plain("甲乙丙丁戊己", source)
+            assertSame(imported, imported.edit(imported.current))
+            val firstSplit = imported.split(2).select(1)
+            assertSame(source, firstSplit.documentSource)
+            assertSame(source, firstSplit.split(3).restore(Long.MAX_VALUE).documentSource)
+            val edited = firstSplit.edit("  用户编辑\r\n")
+            val restored = edited.select(0).split(3).restore(Long.MAX_VALUE)
+            assertEquals(edited.fullText(), restored.current)
+            assertEquals(source.copy(edited = true), restored.documentSource)
+            assertFalse(restored.segmented)
+        }
+    }
+
     @Test fun restoringLargeEditedDocumentChecksMemoryBeforeJoining() {
         val original = "甲".repeat(120_000)
         val split = ArticleDocument.plain(original).split(2)

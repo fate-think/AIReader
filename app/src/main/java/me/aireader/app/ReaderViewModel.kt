@@ -7,6 +7,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -41,6 +42,7 @@ data class ReaderState(
     val selectedModeId: String? = null,
     val document: ArticleDocument = ArticleDocument.plain(),
     val reportPart: ArticlePartSource? = null,
+    val documentImport: DocumentImportState = DocumentImportState.Idle,
     val preprocessOptions: PreprocessOptions = PreprocessOptions(),
     val historyOptions: HistorySaveOptions = HistorySaveOptions(),
     val settings: ApiSettings = ApiSettings(),
@@ -130,6 +132,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     val apiNotices = apiNoticeChannel.receiveAsFlow()
     private var selectedApiKey: String? = null
     private var readingJob: Job? = null
+    private var documentImportJob: Job? = null
+    private val documentReader = SafDocumentReader(context.contentResolver)
+    private val documentImportNoticeChannel = Channel<Unit>(Channel.CONFLATED)
+    internal val documentImportNotices = documentImportNoticeChannel.receiveAsFlow()
     private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
     private var testJob: Job? = null
@@ -389,7 +395,8 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         accumulated = StringBuilder()
         accumulatedThinking = StringBuilder()
         cachedHtml = null
-        _state.value = snapshot.withMarkdownGenerationStarted()
+        cancelDocumentImport()
+        _state.value = _state.value.withMarkdownGenerationStarted()
         readingJob = viewModelScope.launch {
             var lastUpdate = 0L
             try {
@@ -495,11 +502,107 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         _state.value = _state.value.withClearedMarkdown()
     }
 
+    internal fun beginDocumentSelection(): Boolean {
+        val current = _state.value
+        if (current.documentImport.busy || current.readingActive || readingJob?.isActive == true) return false
+        _state.value = current.copy(documentImport = DocumentImportState.Selecting(current.document))
+        return true
+    }
+
+    internal fun failDocumentSelection() {
+        if (_state.value.documentImport is DocumentImportState.Selecting) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.READ))
+        }
+    }
+
+    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> ArticleDocument = documentReader::read) {
+        val selection = _state.value.documentImport
+        if (selection === DocumentImportState.DiscardPickerResult) {
+            updateDocumentImport(DocumentImportState.Idle)
+            return
+        }
+        if (selection !is DocumentImportState.Selecting) return
+        if (uri == null) {
+            updateDocumentImport(DocumentImportState.Idle)
+            return
+        }
+        val loading = DocumentImportState.Loading(selection.expected)
+        updateDocumentImport(loading)
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val replacement = read(uri)
+                if (_state.value.documentImport !== loading) return@launch
+                if (!canCommitDocumentImport(loading.expected)) {
+                    updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+                } else if (loading.expected.segmented || loading.expected.current.isNotEmpty()) {
+                    updateDocumentImport(DocumentImportState.Confirming(loading.expected, replacement))
+                } else {
+                    commitDocumentImport(loading.expected, replacement)
+                }
+            } catch (cancelled: CancellationException) {
+                if (_state.value.documentImport === loading) updateDocumentImport(DocumentImportState.Idle)
+                throw cancelled
+            } catch (failure: Exception) {
+                if (_state.value.documentImport !== loading) return@launch
+                val issue = when (failure) {
+                    is DocumentImportException -> failure.issue
+                    is SecurityException -> DocumentImportIssue.ACCESS
+                    else -> DocumentImportIssue.READ
+                }
+                updateDocumentImport(DocumentImportState.Failed(issue))
+            }
+        }
+        documentImportJob = job
+        job.start()
+    }
+
+    internal fun confirmDocumentImport(confirmation: DocumentImportState.Confirming) {
+        if (_state.value.documentImport === confirmation) {
+            commitDocumentImport(confirmation.expected, confirmation.replacement)
+        }
+    }
+
+    internal fun cancelDocumentImport() {
+        val next = when (_state.value.documentImport) {
+            DocumentImportState.Idle, DocumentImportState.DiscardPickerResult -> return
+            // OpenDocument returns no request token. Consume its reply before opening another picker.
+            is DocumentImportState.Selecting -> DocumentImportState.DiscardPickerResult
+            else -> DocumentImportState.Idle
+        }
+        updateDocumentImport(next)
+        documentImportJob?.cancel()
+        documentImportJob = null
+    }
+
+    private fun canCommitDocumentImport(expected: ArticleDocument): Boolean {
+        val current = _state.value
+        return current.document === expected && !current.readingActive && readingJob?.isActive != true
+    }
+
+    private fun commitDocumentImport(expected: ArticleDocument, replacement: ArticleDocument) {
+        if (!canCommitDocumentImport(expected)) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+            return
+        }
+        replaceReadingWorkspace(replacement)
+        documentImportNoticeChannel.trySend(Unit)
+    }
+
+    private fun updateDocumentImport(importState: DocumentImportState) {
+        _state.value = _state.value.copy(documentImport = importState)
+    }
+
     /** Replaces only the unsaved reading workspace after clipboard text has been validated. */
     fun importClipboardArticle(text: String, confirmed: ArticleDocument? = null): Boolean {
         val draft = _state.value.document
         if ((draft.segmented || confirmed != null) && draft !== confirmed) return false
         require(text.isNotBlank())
+        cancelDocumentImport()
+        replaceReadingWorkspace(ArticleDocument.plain(text))
+        return true
+    }
+
+    private fun replaceReadingWorkspace(document: ArticleDocument) {
         requestGeneration.invalidate()
         readingCall?.cancel()
         readingJob?.cancel()
@@ -511,8 +614,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         pendingExport = null
         pendingHtmlExport = null
         followupOrigin = null
-        _state.value = _state.value.withClearedMarkdown().copy(document = ArticleDocument.plain(text))
-        return true
+        val current = _state.value
+        val picker = if (current.documentImport === DocumentImportState.DiscardPickerResult) {
+            DocumentImportState.DiscardPickerResult
+        } else {
+            DocumentImportState.Idle
+        }
+        _state.value = current.withClearedMarkdown().copy(document = document, documentImport = picker)
     }
 
     fun prepareMarkdownExport(): Boolean {

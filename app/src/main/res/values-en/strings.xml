@@ -396,4 +396,24 @@
     <string name="split_insufficient">Too little text for this many parts. Reduce the count or increase the target length.</string>
     <string name="split_too_large">The combined text is too large for a single editor. Continue reading in parts.</string>
     <string name="split_failed">Could not complete the operation. Your article is still available. Try again.</string>
+    <string name="document_import_action">Import document</string>
+    <string name="document_import_placeholder">Type or paste an article, or import a local document.</string>
+    <string name="document_import_loading">Importing document…</string>
+    <string name="document_import_success">Document imported</string>
+    <string name="document_import_untitled">Unnamed document</string>
+    <string name="document_import_edited">Edited</string>
+    <string name="document_import_markdown_preserved">Markdown formatting preserved</string>
+    <string name="document_import_status">Imported document</string>
+    <string name="document_import_encoding">Encoding: %1$s</string>
+    <string name="document_import_replace_title">Replace current article?</string>
+    <string name="document_import_replace_body">Importing this document will replace the current article.</string>
+    <string name="document_import_replace_segments">The current article has %1$d parts. Importing this document will replace all parts and their edits.</string>
+    <string name="document_import_replace_confirm">Replace article</string>
+    <string name="document_import_unsupported">Choose a supported TXT or Markdown document.</string>
+    <string name="document_import_empty">The document contains no text to import.</string>
+    <string name="document_import_invalid_utf8">The document could not be decoded as UTF-8.</string>
+    <string name="document_import_too_large">The document is too large. Choose a smaller document.</string>
+    <string name="document_import_access">The original file could not be accessed. Select it again.</string>
+    <string name="document_import_read_failed">The document could not be read. Select a file again.</string>
+    <string name="document_import_changed">The document import could not be completed. Try again.</string>
 </resources>
