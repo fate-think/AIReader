@@ -671,8 +671,9 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                     if (!spine[index].linear) continue
                     for ((offset, orders) in locationsAt(index).positions.descendingMap()) {
                         budget.check()
-                        externalStarts.headMap(orders.last, true).clear()
-                        externalStarts[orders.last] = BookPosition(index, offset)
+                        // A later alias cannot establish a new boundary at an already claimed position.
+                        externalStarts.headMap(orders.first, true).clear()
+                        externalStarts[orders.first] = BookPosition(index, offset)
                     }
                     val subtreeEnd = unknownStarts[index] ?: continue
                     val begin = BookPosition(index, 0)

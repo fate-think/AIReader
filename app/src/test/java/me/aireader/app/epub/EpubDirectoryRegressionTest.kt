@@ -177,13 +177,17 @@ class EpubDirectoryRegressionTest {
             "Book/Setup/long.xhtml" to html("<p>Long</p>", "T".repeat(700)))
         val file = fixture(temp.newFile(), packageXml(items, spine), contents)
         EpubParser(EpubLimits(cacheWeight = 240)).openFile(file).use { book ->
-            suspend fun get(i: Int) = book.extractChapters(setOf("spine:$i")).completeText
-            assertEquals(listOf("A", "B", "A", "C", "Long", "A", "B"), (listOf(0, 1, 0, 2, 3, 0, 1)).map { get(it) })
-            assertEquals(5, book.workload().contentReads)
+            suspend fun extractWithReads(index: Int): Pair<String?, Int> {
+                val before = book.workload().contentReads
+                val text = book.extractChapters(setOf("spine:$index")).completeText
+                return text to (book.workload().contentReads - before)
+            }
+            val extracted = listOf(0, 1, 0, 2, 3, 0, 1).map { extractWithReads(it) }
+            // The first oversized resource read builds its boundary table. Extraction reads it again.
+            assertEquals(listOf("A" to 1, "B" to 1, "A" to 0, "C" to 1, "Long" to 2, "A" to 0, "B" to 1), extracted)
             assertEquals(2, book.workload().cachedContent)
             assertTrue(book.workload().cachedWeight <= 240)
-            assertEquals("Long", get(3))
-            assertEquals(6, book.workload().contentReads)
+            assertEquals("Long" to 1, extractWithReads(3))
         }
     }
 

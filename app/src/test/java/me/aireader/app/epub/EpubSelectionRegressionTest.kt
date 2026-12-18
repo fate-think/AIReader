@@ -282,8 +282,11 @@ class EpubSelectionRegressionTest {
                     assertNull(result.text)
                     assertNull(result.completeText)
                     val scan = session.scanSupplements()
+                    assertFalse(scan.complete)
                     assertEquals(setOf(0), scan.uncertainSpineIndices)
-                    assertTrue(scan.entries.isEmpty())
+                    assertTrue("Unexpected supplements for $target with terminal=$terminal ${scan.entries.map { it.slice }}",
+                        scan.entries.isEmpty())
+                    assertEquals("First\n\n", session.extractChapters(setOf(directory.chapters.first().id)).completeText)
                     if (!terminal) assertEquals("C", session.extractChapters(setOf(directory.chapters.last().id)).completeText)
                 }
             }
