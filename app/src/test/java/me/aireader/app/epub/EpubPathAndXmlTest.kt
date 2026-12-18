@@ -51,7 +51,7 @@ class EpubPathAndXmlTest {
             assertEquals(3, book.spine.size)
             assertEquals(ChapterStatus.INVALID_TARGET, book.chapters[0].initialStatus)
             assertEquals(ChapterStatus.INVALID_TARGET, book.chapters[1].initialStatus)
-            assertEquals("Safe", book.extractSelection(setOf(book.chapters.last().id)).text)
+            assertEquals("Safe", book.extractChapters(setOf(book.chapters.last().id)).text)
             assertTrue(book.warnings.any { it.code == EpubWarningCode.DUPLICATE_SPINE_RESOURCE })
             val scan = book.scanSupplements()
             assertFalse(scan.complete)
@@ -72,7 +72,7 @@ class EpubPathAndXmlTest {
         EpubParser().openFile(file).use { book ->
             assertEquals(750, book.chapters.map { it.id }.toSet().size)
             val id = book.chapters.last().id
-            assertEquals("Text 750", book.extractSelection(setOf(id)).text)
+            assertEquals("Text 750", book.extractChapters(setOf(id)).text)
             assertEquals(id, book.resolveChapters(setOf(id)).single().id)
         }
     }

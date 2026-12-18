@@ -20,7 +20,8 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     val spine: List<EpubSpineItem> = Collections.unmodifiableList(book.spine)
     val directorySource get() = directorySnapshot.source
     val chapters get() = directorySnapshot.chapters
-    val warnings get() = warningsCopy(book.warnings + directoryState.initial.warnings)
+    val packageWarnings: List<EpubWarning> = immutableList(warningsCopy(book.warnings))
+    val warnings get() = directoryState.allWarnings
     val directorySnapshot: EpubDirectorySnapshot get() = directoryState.snapshot()
 
     private val mutex = Mutex()
@@ -30,15 +31,23 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     private var cacheWeight = 0L
     private var contentReads = 0
     private var boundaryBuilds = 0
+    private var lastBatchMeasures = 0
+    private var lastBatchMeasureHits = 0
     private val sessionId = UUID.randomUUID()
     private val indices = spine.filter { it.path != null }.groupBy { it.path }
+    private val repeatedByPath = indices.filterValues { it.size > 1 }.mapValues { (_, occurrences) ->
+        val (linear, auxiliary) = occurrences.partition { it.linear }
+        SpineCandidates(linear, auxiliary)
+    }
     private val linearPositions = spine.count { it.linear }
     @Volatile private var directoryState = DirectoryState(directory, 0)
 
     private data class ContentKey(val path: String, val html: Boolean)
     private data class CachedText(val indexed: IndexedEpubText, val weight: Long)
+    private data class SpineCandidates(val linear: List<EpubSpineItem>, val auxiliary: List<EpubSpineItem>)
 
-    private class Entry(val node: EpubChapterNode, val order: Int, val spineIndex: Int?, val ambiguous: Boolean) {
+    private class Entry(val node: EpubChapterNode, val order: Int, val spineIndex: Int?,
+                        val candidates: SpineCandidates?) {
         var subtreeEnd = order + 1
     }
 
@@ -53,14 +62,21 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     private data class RangeEnd(val boundary: EpubBoundary, val safeEnd: BookPosition?, val warning: EpubWarning? = null)
     private data class Resolution(val chapter: EpubResolvedChapter, val own: List<ChapterRange>,
                                   val uncertain: List<ChapterRange>, val ownStatus: ChapterStatus)
+    private data class MeasuredText(val count: Long, val wholeLinear: Int, val failed: List<EpubResourceFailure>,
+                                    val slices: List<EpubResourceSlice>, val text: String?)
 
     private inner class DirectoryState(val initial: InitialDirectory, revision: Int) {
         val version = EpubDirectoryVersion(sessionId, revision)
         @Volatile var validated = initial.source == EpubDirectory.SPINE
         val flat = linkedMapOf<String, Entry>()
         val bySpine = TreeMap<Int, MutableList<Entry>>()
+        val ambiguousByPath = mutableMapOf<String, TreeMap<Int, Entry>>()
         val unplaced = TreeMap<Int, Entry>()
         val ordered: List<Entry>
+        val boundarySpines: List<Int>
+        val directoryWarnings = immutableList(initial.warnings.filter { it.chapterId == null })
+        val allWarnings = immutableList(warningsCopy(packageWarnings + initial.warnings))
+        val chapterWarnings = initial.warnings.filter { it.chapterId != null }.groupBy { it.chapterId }
         // One compact table per referenced Spine position, with one location per directory node.
         val locations = mutableMapOf<Int, ResourceLocations>()
         var supplements: EpubSupplementScan? = null
@@ -68,16 +84,20 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
 
         init {
             fun add(node: EpubChapterNode) {
-                val refs = indices[node.target?.resourcePath].orEmpty()
+                val path = node.target?.resourcePath
+                val refs = indices[path].orEmpty()
                 val index = if (initial.source == EpubDirectory.SPINE) node.id.substringAfter(':').toInt()
-                    else refs.firstOrNull()?.index
-                val entry = Entry(node, flat.size, index, initial.source != EpubDirectory.SPINE && refs.size > 1)
+                    else refs.singleOrNull()?.index
+                val candidates = if (initial.source == EpubDirectory.SPINE) null else repeatedByPath[path]
+                val entry = Entry(node, flat.size, index, candidates)
                 flat[node.id] = entry
                 if (index != null) bySpine.getOrPut(index) { mutableListOf() }.add(entry)
                 val unknownPosition = node.initialStatus != ChapterStatus.GROUP &&
                     (node.target == null || node.initialStatus == ChapterStatus.MISSING_RESOURCE ||
                         node.initialStatus == ChapterStatus.ENCRYPTED)
-                if (entry.ambiguous || index == null && unknownPosition && initial.source != EpubDirectory.SPINE) {
+                if (path != null && candidates != null) {
+                    ambiguousByPath.getOrPut(path) { TreeMap() }[entry.order] = entry
+                } else if (index == null && unknownPosition && initial.source != EpubDirectory.SPINE) {
                     unplaced[entry.order] = entry
                 }
                 node.children.forEach(::add)
@@ -85,9 +105,10 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
             }
             initial.nodes.forEach(::add)
             ordered = flat.values.toList()
+            boundarySpines = spine.filter { it.index in bySpine || it.path?.let(ambiguousByPath::containsKey) == true }.map { it.index }
         }
 
-        fun snapshot() = EpubDirectorySnapshot(version, initial.source, initial.nodes, validated)
+        fun snapshot() = EpubDirectorySnapshot(version, initial.source, initial.nodes, validated, directoryWarnings)
     }
 
     /** Check the provisional directory before retaining UI selections or chapter statistics. */
@@ -107,6 +128,7 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
         return task { work ->
             requested.sortedBy { work.directory.flat[it]?.spineIndex ?: Int.MAX_VALUE }
                 .associateWith { work.countChapter(it) }.let { counts -> requested.map(counts::getValue) }
+                .also { work.recordBatchMeasures() }
         }
     }
 
@@ -114,24 +136,13 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     suspend fun chapterUnits(chapterId: String, includeDescendants: Boolean = true): List<EpubTextUnit> =
         task { it.units(chapterId, includeDescendants) }
 
-    suspend fun countSelection(ids: Set<String>): EpubSelection {
-        val requested = ids.boundedChapterIds()
-        return task { it.fromChapters(requested, false).selection }
-    }
-
-    suspend fun extractSelection(ids: Set<String>): EpubExtraction {
-        val requested = ids.boundedChapterIds()
-        return task { it.fromChapters(requested, true) }
-    }
-
     suspend fun countSelection(selection: EpubUnitSelection): EpubSelection = select(selection, false).selection
 
     suspend fun extractSelection(selection: EpubUnitSelection): EpubExtraction = select(selection, true)
 
     private suspend fun select(selection: EpubUnitSelection, buildText: Boolean): EpubExtraction {
         if (selection.unitIds.size > spine.size + 3 * limits.chapters) throw EpubException(EpubError.LIMIT)
-        val snapshot = selection.copy(unitIds = selection.unitIds.toSet())
-        return task { it.fromUnits(snapshot, buildText) }
+        return task { it.fromUnits(selection, buildText) }
     }
 
     suspend fun scanSupplements(): EpubSupplementScan = task { it.scanSupplements() }
@@ -147,9 +158,11 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     }
 
     internal data class Workload(val contentReads: Int, val boundaryBuilds: Int, val cachedContent: Int,
-                                 val cachedWeight: Long, val cachedBoundaryTables: Int)
+                                 val cachedWeight: Long, val cachedBoundaryTables: Int,
+                                 val lastBatchMeasures: Int, val lastBatchMeasureHits: Int)
     internal fun workload(): Workload = synchronized(closeLock) {
-        Workload(contentReads, boundaryBuilds, cache.size, cacheWeight, directoryState.locations.size)
+        Workload(contentReads, boundaryBuilds, cache.size, cacheWeight, directoryState.locations.size,
+            lastBatchMeasures, lastBatchMeasureHits)
     }
 
     override fun close() {
@@ -234,6 +247,17 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     private inner class Work(private val budget: EpubBudget, val directory: DirectoryState) {
         private val resolutions = mutableMapOf<String, Resolution>()
         private val failures = mutableMapOf<Int, EpubResourceFailure>()
+        // Batch counts reuse only lengths and read outcomes. Bound both the number of entries and
+        // the total retained range/failure references. The Work fixes the directory and decoding policy.
+        private val measures = LinkedHashMap<List<ChapterRange>, MeasuredText>(16, 0.75f, true)
+        private var measureWeight = 0
+        private var measureHits = 0
+
+        fun recordBatchMeasures() = synchronized(closeLock) {
+            budget.check()
+            lastBatchMeasures = measures.size
+            lastBatchMeasureHits = measureHits
+        }
         // Retain one working resource even when it exceeds the long-lived LRU budget.
         private var previousKey: ContentKey? = null
         private var previousIndex: IndexedEpubText? = null
@@ -319,7 +343,8 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
         }
 
         private suspend fun locate(entry: Entry): Location = entry.spineIndex?.let { locationsAt(it).entries.getValue(entry.node.id) }
-            ?: invalid(entry, entry.node.initialStatus)
+            ?: invalid(entry, entry.node.initialStatus, EpubWarningCode.DUPLICATE_SPINE_RESOURCE
+                .takeIf { entry.candidates != null })
 
         private fun warning(location: Location, chapterId: String): EpubWarning {
             val culprit = location.boundary.chapterId?.let { directory.flat[it] }
@@ -339,9 +364,14 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 return RangeEnd(EpubBoundary(EpubBoundaryKind.INFERRED, localEnd), localEnd)
             }
 
-            val unplaced = directory.unplaced.ceilingEntry(entry.subtreeEnd)
-            for ((index, _) in directory.bySpine.tailMap(start.spineIndex, true)) {
+            val firstAtStart = locationsAt(start.spineIndex).positions[start.textOffset]?.first ?: entry.order
+            // A later alias must consider bad nodes between it and the first claimant of the same text.
+            val betweenAliases = directory.unplaced.higherEntry(firstAtStart)?.takeIf { it.key < entry.order }
+            val unplaced = betweenAliases ?: directory.unplaced.ceilingEntry(entry.subtreeEnd)
+            val firstIndex = directory.boundarySpines.binarySearch(start.spineIndex)
+            for (i in firstIndex until directory.boundarySpines.size) {
                 budget.check()
+                val index = directory.boundarySpines[i]
                 if (!linear && index != start.spineIndex) break
                 if (spine[index].linear != linear) continue
                 val table = locationsAt(index)
@@ -351,32 +381,32 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                     budget.check()
                     orders.first < entry.order || orders.last >= entry.subtreeEnd
                 }
-                val badAfter = table.bad.ceilingEntry(entry.subtreeEnd)
-                val badBefore = if (index != start.spineIndex || exact != null && exact.value.last < entry.order) {
-                    table.bad.firstEntry()?.takeIf { it.key < entry.order }
-                } else {
-                    val aliasStart = table.positions[start.textOffset]?.first ?: entry.order
-                    table.bad.higherEntry(aliasStart)?.takeIf { it.key < entry.order }
-                }
-                val bad = badBefore ?: badAfter
-                if (unplaced != null && (exact == null || unplaced.key < exact.value.last) &&
-                    (bad == null || unplaced.key < bad.key)) {
+                val exactOrder = exact?.value?.let { if (it.first !in entry.order until entry.subtreeEnd) it.first else it.last }
+                val earlierOrder = exactOrder != null && exactOrder < firstAtStart
+                val badBefore = if (index != start.spineIndex || earlierOrder) 0
+                    else firstAtStart + 1
+                val badAnchor = table.bad.ceilingEntry(badBefore)?.takeIf { it.key < entry.order }
+                    ?: table.bad.ceilingEntry(entry.subtreeEnd)
+                val candidates = spine[index].path?.let(directory.ambiguousByPath::get)
+                val ambiguous = candidates?.ceilingEntry(badBefore)?.takeIf { it.key < entry.order }
+                    ?: candidates?.ceilingEntry(entry.subtreeEnd)
+                val bad = listOfNotNull(badAnchor?.key, ambiguous?.key).minOrNull()
+                if (unplaced != null && (exactOrder == null || unplaced.key < exactOrder) &&
+                    (bad == null || unplaced.key < bad)) {
                     // Before crossing into another file, the next placed directory node can still
                     // establish an earlier end. An unplaced target cannot establish a safe prefix.
-                    if (exact != null || index != start.spineIndex || linear && directory.bySpine.higherKey(index) == null) {
+                    if (exact != null || index != start.spineIndex || linear && i == directory.boundarySpines.lastIndex) {
                         return uncertainEnd(entry, start, null, invalid(unplaced.value, unplaced.value.node.initialStatus))
                     }
                 }
-                if (bad != null && (badBefore != null || exact == null || bad.key < exact.value.last ||
-                        exact.value.last < entry.order)) {
-                    val culprit = directory.ordered[bad.key]
-                    return uncertainEnd(entry, start, index.takeUnless { culprit.ambiguous }, bad.value)
+                if (bad != null && (exactOrder == null || bad < exactOrder || earlierOrder)) {
+                    val culprit = directory.ordered[bad]
+                    return uncertainEnd(entry, start, index, badAnchor?.takeIf { it.key == bad }?.value ?: locate(culprit))
                 }
                 if (exact != null) {
                     val position = BookPosition(index, exact.key)
-                    val outsideOrder = if (exact.value.first < entry.order) exact.value.first else exact.value.last
                     return RangeEnd(EpubBoundary(EpubBoundaryKind.EXACT, position,
-                        directory.ordered[outsideOrder].node.id), position)
+                        directory.ordered[checkNotNull(exactOrder)].node.id), position)
                 }
             }
             if (unplaced != null) return uncertainEnd(entry, start, null, invalid(unplaced.value, unplaced.value.node.initialStatus))
@@ -417,7 +447,7 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
             val origin = locate(entry)
             val start = origin.start
             val ownPath = entry.node.target?.resourcePath
-            val notes = mutableListOf<EpubWarning>()
+            val notes = directory.chapterWarnings[id].orEmpty().toMutableList()
             origin.warning?.let { notes.add(warning(origin, id)) }
             val children = entry.node.children.map { resolve(directory.flat.getValue(it.id)) }
             val childRanges = mergeRanges(children.flatMap { it.chapter.ranges })
@@ -454,18 +484,24 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 if (stop != null && start < stop && !conflicts) {
                     val trusted = if (missingChild) {
                         // A broken descendant can own any part after its earliest possible start.
-                        minOf(stop, firstPossibleChild(entry, start, linear, stop))
+                        val (position, culprit) = firstPossibleChild(entry, start, linear, stop)
+                        if (culprit != null) notes.add(warning(locate(culprit), id))
+                        position
                     } else stop
-                    if (trusted > start) own = subtractChildRanges(ChapterRange(start, trusted, linear), compatible)
+                    if (trusted > start) {
+                        val occupied = mergeRanges(compatible + uncertain.filter {
+                            it.linearOnly == linear && (linear || it.start.spineIndex == start.spineIndex)
+                        })
+                        own = subtractChildRanges(ChapterRange(start, trusted, linear), occupied)
+                    }
                     if (trusted < stop) uncertain.add(ChapterRange(trusted, stop, linear))
                     if (children.isNotEmpty() && compatible.any { it.start > start }) {
                         introduction = own.firstOrNull { it.start == start }
                     }
                 }
-                if (limit.warning != null || conflicts) {
-                    val from = if (conflicts) start else stop ?: start
+                if (conflicts) {
                     val until = if (linear) BookPosition(spine.size, 0) else BookPosition(start.spineIndex, table.length)
-                    if (from < until) uncertain.add(ChapterRange(from, until, linear))
+                    if (start < until) uncertain.add(ChapterRange(start, until, linear))
                 }
                 ownStatus = when {
                     limit.warning != null || missingChild || conflicts ->
@@ -506,22 +542,44 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
             return Resolution(chapter, own, mergeRanges(uncertain), ownStatus).also { resolutions[id] = it }
         }
 
-        private suspend fun firstPossibleChild(entry: Entry, start: BookPosition, linear: Boolean, end: BookPosition): BookPosition {
+        private suspend fun firstPossibleChild(entry: Entry, start: BookPosition, linear: Boolean,
+                                               end: BookPosition): Pair<BookPosition, Entry?> {
             var earliest = end
+            var culprit: Entry? = null
             for (i in entry.order + 1 until entry.subtreeEnd) {
                 budget.check()
                 val child = directory.ordered[i]
                 if (child.node.initialStatus == ChapterStatus.GROUP) continue
+                val candidates = child.candidates
+                if (candidates != null) {
+                    val positions = if (linear) candidates.linear else candidates.auxiliary
+                    val found = positions.binarySearchBy(start.spineIndex) { it.index }
+                    val candidate = positions.getOrNull(if (found >= 0) found else -found - 1)
+                    // The earliest matching occurrence inside the parent bounds all later ones.
+                    if (candidate != null && (linear || candidate.index == start.spineIndex)) {
+                        val position = BookPosition(candidate.index, 0).coerceAtLeast(start)
+                        if (position < earliest) {
+                            earliest = position
+                            culprit = child
+                        }
+                    }
+                    if (earliest == start) break
+                    continue
+                }
                 val at = child.spineIndex
-                if (at != null && spine[at].linear != linear) continue
-                val position = locate(child).start ?: when {
-                    at == null || child.ambiguous -> start
+                if (at != null && (spine[at].linear != linear || !linear && at != start.spineIndex)) continue
+                if (locate(child).start != null) continue
+                val position = when {
+                    at == null -> start
                     else -> BookPosition(at, 0).coerceAtLeast(start)
                 }
-                if (position <= start) return start
-                earliest = minOf(earliest, position)
+                if (position < earliest) {
+                    earliest = position
+                    culprit = child
+                }
+                if (earliest == start) break
             }
-            return earliest
+            return earliest to culprit
         }
 
         suspend fun chapter(id: String): EpubResolvedChapter = directory.flat[id]?.let { resolve(it).chapter }
@@ -531,7 +589,11 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
 
         suspend fun countChapter(id: String): EpubResolvedChapter {
             val resolved = chapter(id)
-            val count = fromChapters(setOf(id), false).selection
+            val units = directory.flat[id]?.let { units(id, descendants = true) }.orEmpty()
+            val problems = if (resolved.status in setOf(ChapterStatus.AVAILABLE, ChapterStatus.NO_TEXT)) emptyMap()
+                else mapOf(id to resolved.status)
+            val request = EpubUnitSelection(directory.version, units.mapTo(linkedSetOf()) { it.id })
+            val count = selection(request, setOf(id), units, problems, false, resolved.warnings, chapterCount = true).selection
             val status = when (count.completeness) {
                 EpubCompleteness.COMPLETE -> ChapterStatus.AVAILABLE
                 EpubCompleteness.PARTIAL -> ChapterStatus.PARTIAL
@@ -554,7 +616,7 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
             val (chapter, own, _, status) = resolve(entry)
             if (own.isEmpty() && (status == ChapterStatus.GROUP ||
                     status == ChapterStatus.NO_TEXT && entry.node.children.isNotEmpty())) return null
-            return EpubTextUnit(EpubTextUnitId(directory.version, entry.node.id), entry.node.id, own,
+            return EpubTextUnit(EpubTextUnitId(directory.version, entry.node.id), entry.node.id, immutableList(own),
                 status, chapter.warnings.filter { it.chapterId == entry.node.id },
                 chapter.warnings.any { it.chapterId == entry.node.id && it.code == EpubWarningCode.SHARED_START })
         }
@@ -574,72 +636,78 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 val supplemental = synchronized(closeLock) { directory.supplementUnits[id] }
                 supplemental ?: directory.flat[id.key]?.let { unit(it) } ?: throw EpubException(EpubError.STALE_SELECTION)
             }
-            return selection(units.mapNotNull { it.chapterId }.toSet(), units, emptyMap(), buildText)
-        }
-
-        suspend fun fromChapters(ids: Set<String>, buildText: Boolean): EpubExtraction {
-            val units = linkedMapOf<EpubTextUnitId, EpubTextUnit>()
-            val unavailable = linkedMapOf<String, ChapterStatus>()
-            // Normalize overlapping subtrees before expanding their units.
-            var through = -1
-            for (id in ids.sortedBy { directory.flat[it]?.order ?: Int.MAX_VALUE }) {
-                val entry = directory.flat[id]
-                if (entry == null) { unavailable[id] = ChapterStatus.INVALID_TARGET; continue }
-                val resolved = resolve(entry).chapter
-                if (resolved.status !in setOf(ChapterStatus.AVAILABLE, ChapterStatus.NO_TEXT)) unavailable[id] = resolved.status
-                for (i in maxOf(entry.order, through) until entry.subtreeEnd) {
-                    unit(directory.ordered[i])?.let { units[it.id] = it }
-                }
-                through = maxOf(through, entry.subtreeEnd)
-            }
-            return selection(ids, units.values, unavailable, buildText, rollUpChapters = true)
+            return selection(request, units.mapNotNull { it.chapterId }.toSet(), units, emptyMap(), buildText)
         }
 
         suspend fun scanSupplements(): EpubSupplementScan {
             synchronized(closeLock) { directory.supplements }?.let { return it }
             val chapters = directory.ordered.map { resolve(it) }
-            val covered = expand(chapters.flatMap { it.chapter.ranges }.filter { it.linearOnly })
-            val unknown = expand(chapters.flatMap { it.uncertain }.filter { it.linearOnly }).keys.toMutableSet()
-            val badPaths = mutableSetOf<String>()
-            var unplacedTarget = false
+            val uncertainty = chapters.flatMap { it.uncertain }.filter { it.linearOnly }.toMutableList()
+            // For candidates at the same position, the last possible subtree end gives the widest gap.
+            val unknownStarts = TreeMap<Int, Int>()
             for (entry in directory.ordered) {
                 budget.check()
-                val loc = locate(entry)
-                if (loc.start != null || loc.status == ChapterStatus.GROUP) continue
-                if (entry.spineIndex == null && entry.order in directory.unplaced) {
-                    unplacedTarget = true
-                    break
+                val index = entry.spineIndex ?: continue
+                if (spine[index].linear && locate(entry).start == null) {
+                    unknownStarts[index] = maxOf(unknownStarts[index] ?: 0, entry.subtreeEnd)
                 }
-                entry.node.target?.resourcePath?.let(badPaths::add)
             }
-            // A target with no reliable placement cannot authorize any uncovered gaps.
-            if (unplacedTarget) spine.filter { it.linear }.mapTo(unknown) { it.index }
-            else for (path in badPaths) for (item in indices[path].orEmpty()) if (item.linear) unknown.add(item.index)
+            for ((path, entries) in directory.ambiguousByPath) {
+                val subtreeEnd = entries.values.maxOf { it.subtreeEnd }
+                for (candidate in repeatedByPath.getValue(path).linear) {
+                    budget.check()
+                    unknownStarts[candidate.index] = maxOf(unknownStarts[candidate.index] ?: 0, subtreeEnd)
+                }
+            }
+            if (directory.unplaced.isNotEmpty()) {
+                // A target with no Spine evidence cannot authorize any uncovered gap.
+                uncertainty.add(ChapterRange(BookPosition(0, 0), BookPosition(spine.size, 0)))
+            } else if (unknownStarts.isNotEmpty()) {
+                // Scan backwards by position. For each unknown start, skip boundaries inside its subtree
+                // or preceding it in the directory. This still admits an exact anchor in the same file.
+                val externalStarts = TreeMap<Int, BookPosition>()
+                for (index in directory.boundarySpines.asReversed()) {
+                    budget.check()
+                    if (!spine[index].linear) continue
+                    for ((offset, orders) in locationsAt(index).positions.descendingMap()) {
+                        budget.check()
+                        externalStarts.headMap(orders.last, true).clear()
+                        externalStarts[orders.last] = BookPosition(index, offset)
+                    }
+                    val subtreeEnd = unknownStarts[index] ?: continue
+                    val begin = BookPosition(index, 0)
+                    val end = if (directory.initial.source == EpubDirectory.SPINE) BookPosition(index + 1, 0)
+                        else externalStarts.ceilingEntry(subtreeEnd)?.value ?: BookPosition(spine.size, 0)
+                    if (begin < end) uncertainty.add(ChapterRange(begin, end))
+                }
+            }
+            val unknown = expand(uncertainty).keys
+            val excluded = expand(chapters.flatMap { it.chapter.ranges }.filter { it.linearOnly } + uncertainty)
             val supplements = mutableListOf<EpubSupplement>()
             for (item in spine) {
                 budget.check()
                 if (!item.linear) continue
                 val indexed = tryIndex(item.index) ?: continue
-                if (item.index in unknown) continue
                 var offset = 0
                 fun add(end: Int) {
                     if (offset >= end) return
                     val slice = EpubResourceSlice(item.index, offset, end)
                     val range = ChapterRange(BookPosition(item.index, offset), BookPosition(item.index, end))
                     val id = EpubTextUnitId(directory.version, "supplement:${item.index}:$offset:$end")
-                    val unit = EpubTextUnit(id, null, listOf(range), ChapterStatus.AVAILABLE, emptyList())
+                    val unit = EpubTextUnit(id, null, immutableList(listOf(range)), ChapterStatus.AVAILABLE, emptyList())
                     supplements.add(EpubSupplement(indexed.title?.let(::boundedTitle) ?: item.path.orEmpty(), slice, unit))
                 }
-                for ((start, end) in covered[item.index].orEmpty()) {
+                for ((start, end) in excluded[item.index].orEmpty()) {
                     add(start.coerceAtMost(indexed.text.length))
                     offset = end.coerceAtMost(indexed.text.length)
                 }
                 add(indexed.text.length)
             }
             val failed = failures.values.filter { spine[it.spineIndex].linear }.sortedBy { it.spineIndex }
-            val result = EpubSupplementScan(directory.version, supplements.toList(), failed.isEmpty() && unknown.isEmpty(),
-                failed, unknown.toSet(), warningsCopy(book.warnings + directory.initial.warnings +
-                    chapters.flatMap { it.chapter.warnings } + failed.map { EpubWarning(EpubWarningCode.UNREADABLE_CONTENT, it.path) }))
+            val result = EpubSupplementScan(directory.version, immutableList(supplements),
+                failed.isEmpty() && unknown.isEmpty() && unknownStarts.isEmpty() && directory.unplaced.isEmpty(),
+                immutableList(failed), immutableSet(unknown), immutableList(warningsCopy(directory.allWarnings +
+                    chapters.flatMap { it.chapter.warnings } + failed.map { EpubWarning(EpubWarningCode.UNREADABLE_CONTENT, it.path) })))
             synchronized(closeLock) {
                 budget.check()
                 supplements.forEach { directory.supplementUnits[it.unit.id] = it.unit }
@@ -672,37 +740,21 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
             }
         }
 
-        private suspend fun selection(ids: Set<String>, units: Collection<EpubTextUnit>,
-                                      problems: Map<String, ChapterStatus>, buildText: Boolean,
-                                      rollUpChapters: Boolean = false): EpubExtraction {
-            val unavailable = problems.toMutableMap()
-            val notes = (book.warnings + directory.initial.warnings).toMutableList()
-            for ((id, reason) in problems) {
-                if (reason == ChapterStatus.INVALID_TARGET && id !in directory.flat) {
-                    notes.add(EpubWarning(EpubWarningCode.INVALID_TARGET, chapterId = id))
-                }
+        private suspend fun measure(ranges: List<ChapterRange>, buildText: Boolean, chapterCount: Boolean): MeasuredText {
+            if (chapterCount) measures[ranges]?.let {
+                measureHits++
+                return it
             }
-            for (unit in units) {
-                notes.addAll(unit.warnings)
-                if (unit.status !in setOf(ChapterStatus.AVAILABLE, ChapterStatus.NO_TEXT)) {
-                    unit.chapterId?.let { unavailable.putIfAbsent(it, unit.status) }
-                }
-            }
-            val requested = expand(units.flatMap { it.ranges })
             val slices = ArrayList<EpubResourceSlice>()
-            val failed = TreeMap<Int, EpubResourceFailure>()
+            val failed = mutableListOf<EpubResourceFailure>()
             var output = if (buildText) StringBuilder() else null
             var count = 0L
             var trailing = 0
-            var wholeLinear = if (directory.initial.source == EpubDirectory.SPINE) units.count { unit ->
-                val index = unit.chapterId?.let { directory.flat[it]?.spineIndex }
-                unit.status == ChapterStatus.NO_TEXT && index != null && spine[index].linear
-            } else 0
-            for ((index, spans) in requested) {
+            var wholeLinear = 0
+            for ((index, spans) in expand(ranges)) {
                 val source = tryIndex(index)
                 if (source == null) {
-                    failed[index] = failures.getValue(index)
-                    notes.add(EpubWarning(EpubWarningCode.UNREADABLE_CONTENT, spine[index].path))
+                    failed.add(failures.getValue(index))
                     continue
                 }
                 if (spine[index].linear && spans.size == 1 && spans[0].first == 0 &&
@@ -722,9 +774,43 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                         it.append(source.text, start, end)
                     }
                     trailing = (maxOf(start, end - 2) until end).reversed().takeWhile { source.text[it] == '\n' }.size
-                    slices.add(EpubResourceSlice(index, start, end))
+                    if (!chapterCount) slices.add(EpubResourceSlice(index, start, end))
                 }
             }
+            val measured = MeasuredText(count, wholeLinear, failed, slices, output?.takeIf { count > 0 }?.toString())
+            val weight = 1 + ranges.size + failed.size
+            if (chapterCount && weight <= 8_192) {
+                while (measures.size >= 1_024 || measureWeight + weight > 8_192) {
+                    val oldest = measures.entries.iterator()
+                    val entry = oldest.next()
+                    measureWeight -= 1 + entry.key.size + entry.value.failed.size
+                    oldest.remove()
+                }
+                measures[ranges] = measured
+                measureWeight += weight
+            }
+            return measured
+        }
+
+        private suspend fun selection(request: EpubUnitSelection, ids: Set<String>, units: Collection<EpubTextUnit>,
+                                      problems: Map<String, ChapterStatus>, buildText: Boolean,
+                                      chapterWarnings: List<EpubWarning> = emptyList(), chapterCount: Boolean = false): EpubExtraction {
+            val unavailable = problems.toMutableMap()
+            val notes = chapterWarnings.toMutableList()
+            for (unit in units) {
+                notes.addAll(unit.warnings)
+                if (unit.status !in setOf(ChapterStatus.AVAILABLE, ChapterStatus.NO_TEXT)) {
+                    unit.chapterId?.let { unavailable.putIfAbsent(it, unit.status) }
+                }
+            }
+            val measured = measure(mergeRanges(units.flatMap { it.ranges }), buildText, chapterCount)
+            val count = measured.count
+            val emptyLinear = if (directory.initial.source == EpubDirectory.SPINE) units.count { unit ->
+                val index = unit.chapterId?.let { directory.flat[it]?.spineIndex }
+                unit.status == ChapterStatus.NO_TEXT && index != null && spine[index].linear
+            } else 0
+            val failed = TreeMap(measured.failed.associateBy { it.spineIndex })
+            for (failure in measured.failed) notes.add(EpubWarning(EpubWarningCode.UNREADABLE_CONTENT, failure.path))
             val failedLinear = TreeMap(failed.filterKeys { spine[it].linear })
             val failedAuxiliary = TreeMap(failed.filterKeys { !spine[it].linear })
             for (unit in units) {
@@ -741,7 +827,7 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                     failed[index] = failure
                 }
             }
-            for (id in ids.takeIf { rollUpChapters }.orEmpty()) {
+            for (id in ids.takeIf { chapterCount }.orEmpty()) {
                 val entry = directory.flat[id] ?: continue
                 val ranges = resolve(entry).chapter.ranges
                 if (ranges.any { range ->
@@ -776,10 +862,10 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 EpubCompleteness.COMPLETE -> if (capacity == EpubCapacity.EXCEEDS_TOTAL) EpubSelectionStatus.TOO_LARGE
                     else EpubSelectionStatus.COMPLETE
             }
-            return EpubExtraction(EpubSelection(ids, slices, EpubTextLength(count, count), status, unavailable,
-                warningsCopy(notes), completeness, capacity, failed.values.toList(), directory.version,
-                linearPositions > 0 && wholeLinear == linearPositions && !incomplete),
-                output?.takeIf { count > 0 }?.toString())
+            return EpubExtraction(EpubSelection(immutableSet(ids), immutableList(measured.slices), EpubTextLength(count, count),
+                status, Collections.unmodifiableMap(unavailable), immutableList(warningsCopy(notes)), completeness, capacity,
+                immutableList(failed.values), directory.version,
+                linearPositions > 0 && measured.wholeLinear + emptyLinear == linearPositions && !incomplete, request), measured.text)
         }
 
         private fun knownFailure(index: Int): EpubResourceFailure? {

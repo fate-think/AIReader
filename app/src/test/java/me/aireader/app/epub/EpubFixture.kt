@@ -53,6 +53,16 @@ internal fun fixture(file: File, opf: String, resources: Map<String, String>,
 internal fun zip(file: File, entries: Map<String, String>, storeMime: Boolean = true): File =
     zipBytes(file, entries.mapValues { it.value.toByteArray() }, storeMime)
 
+internal suspend fun EpubBookSession.selectChapters(ids: Set<String>): EpubUnitSelection {
+    val directory = validateDirectory()
+    val units = ids.flatMap { chapterUnits(it) }
+    return EpubUnitSelection(directory.version, units.mapTo(linkedSetOf()) { it.id })
+}
+
+internal suspend fun EpubBookSession.extractChapters(ids: Set<String>) = extractSelection(selectChapters(ids))
+
+internal suspend fun EpubBookSession.countSelectedChapters(ids: Set<String>) = countSelection(selectChapters(ids))
+
 private fun zipBytes(file: File, entries: Map<String, ByteArray>, storeMime: Boolean): File {
     ZipOutputStream(file.outputStream()).use { zip ->
         for ((name, bytes) in entries) {

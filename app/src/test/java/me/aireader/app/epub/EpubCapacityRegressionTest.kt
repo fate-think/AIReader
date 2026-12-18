@@ -19,13 +19,13 @@ class EpubCapacityRegressionTest {
                 mapOf("Book/Setup/a.xhtml" to "<p>$text</p>"))
             EpubParser().openFile(file).use { book ->
                 val id = book.chapters.single().id
-                val result = book.extractSelection(setOf(id))
+                val result = book.extractChapters(setOf(id))
                 assertEquals(capacity, result.selection.capacity)
                 assertEquals(EpubCompleteness.COMPLETE, result.selection.completeness)
                 assertEquals(length.toLong(), result.selection.utf16Length)
                 assertEquals(length.toLong(), result.selection.displayCharacterCount)
                 assertEquals(text.takeUnless { capacity == EpubCapacity.EXCEEDS_TOTAL }, result.completeText)
-                assertEquals(result.selection, book.countSelection(setOf(id)))
+                assertEquals(result.selection, book.countSelectedChapters(setOf(id)))
             }
         }
     }
@@ -40,9 +40,9 @@ class EpubCapacityRegressionTest {
                 val (a, b, empty) = book.chapters.map { it.id }
                 assertEquals(ChapterLength.Unknown, book.resolveChapters(setOf(a)).single().length)
                 assertEquals(ChapterLength.Empty, book.countChapter(empty).length)
-                assertEquals(0L, book.countSelection(setOf(empty)).utf16Length)
-                assertEquals("ab", book.extractSelection(setOf(a)).completeText)
-                val all = book.extractSelection(setOf(a, b, empty))
+                assertEquals(0L, book.countSelectedChapters(setOf(empty)).utf16Length)
+                assertEquals("ab", book.extractChapters(setOf(a)).completeText)
+                val all = book.extractChapters(setOf(a, b, empty))
                 assertEquals(6L, all.selection.utf16Length)
                 assertEquals(expected, all.selection.capacity)
                 assertEquals(if (limit == 6) "ab\n\ncd" else null, all.completeText)

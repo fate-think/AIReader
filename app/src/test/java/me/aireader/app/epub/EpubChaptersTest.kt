@@ -20,12 +20,12 @@ class EpubChaptersTest {
             assertEquals(listOf("First", "Second", "Third"), book.chapters.map { it.title })
             assertTrue(book.chapters.all { it.initialStatus == ChapterStatus.UNRESOLVED })
             val ids = book.chapters.map { it.id }
-            assertEquals("Second\n\nExcluded\n\n", book.extractSelection(setOf(ids[1])).text)
+            assertEquals("Second\n\nExcluded\n\n", book.extractChapters(setOf(ids[1])).text)
             val selected = linkedSetOf(ids[2], ids[0])
-            val result = book.extractSelection(selected)
+            val result = book.extractChapters(selected)
             assertEquals("First\n\nSame text\n\nThird\n\nSame text", result.text)
-            assertEquals(result.text!!.length.toLong(), book.countSelection(selected).characters)
-            assertEquals(result.text, book.extractSelection(linkedSetOf(ids[0], ids[2])).text)
+            assertEquals(result.text!!.length.toLong(), book.countSelectedChapters(selected).characters)
+            assertEquals(result.text, book.extractChapters(linkedSetOf(ids[0], ids[2])).text)
             assertEquals(ChapterLength.Counted("Second\n\nExcluded\n\n".length.toLong()), book.countChapter(ids[1]).length)
             val supplement = book.uncoveredLinearText().single()
             assertEquals("Unlisted intro\n\n", book.extractSupplement(supplement).text)
@@ -48,13 +48,13 @@ class EpubChaptersTest {
             val part = book.chapters.first()
             val a = part.children.first()
             val second = part.children.last()
-            val extracted = book.extractSelection(setOf(part.id, a.id, second.id))
+            val extracted = book.extractChapters(setOf(part.id, a.id, second.id))
             val expected = "Intro\n\nChild A\n\nMiddle\n\nFile prefix\n\nChild B\n\n"
             assertEquals(expected, extracted.text)
-            assertEquals(expected.length.toLong(), book.countSelection(setOf(part.id)).characters)
-            assertEquals("Child A\n\nMiddle\n\nFile prefix\n\n", book.extractSelection(setOf(a.id)).text)
+            assertEquals(expected.length.toLong(), book.countSelectedChapters(setOf(part.id)).characters)
+            assertEquals("Child A\n\nMiddle\n\nFile prefix\n\n", book.extractChapters(setOf(a.id)).text)
             assertEquals(ChapterRange(BookPosition(0, 0), BookPosition(0, 7)), book.resolveChapters(setOf(part.id)).single().introduction)
-            assertEquals("Auxiliary", book.extractSelection(setOf(book.chapters.last().id)).text)
+            assertEquals("Auxiliary", book.extractChapters(setOf(book.chapters.last().id)).text)
             assertEquals(listOf(0, 2, 3), extracted.selection.slices.map { it.spineIndex })
         }
     }
@@ -74,13 +74,17 @@ class EpubChaptersTest {
             val alias = section.children[0].children.single()
             assertEquals(ChapterStatus.GROUP, section.initialStatus)
             assertNotEquals(alias.id, section.children[0].id)
-            assertEquals("Alpha\n\nGamma", book.extractSelection(setOf(section.id, alias.id)).text)
-            assertEquals("Alpha\n\n", book.extractSelection(setOf(alias.id)).text)
+            assertEquals("Alpha\n\nGamma", book.extractChapters(setOf(section.id, alias.id)).text)
+            assertEquals("Alpha\n\n", book.extractChapters(setOf(alias.id)).text)
             val missing = book.chapters.last()
-            val partial = book.extractSelection(setOf(section.id, missing.id, "unknown"))
+            val partial = book.extractChapters(setOf(section.id, missing.id))
             assertEquals(EpubSelectionStatus.PARTIAL, partial.selection.status)
             assertEquals(ChapterStatus.INVALID_TARGET, partial.selection.unavailable[missing.id])
             assertTrue(partial.selection.warnings.any { it.code == EpubWarningCode.MISSING_ANCHOR })
+            val version = partial.selection.version
+            assertEpubError(EpubError.STALE_SELECTION) {
+                book.extractSelection(EpubUnitSelection(version, setOf(EpubTextUnitId(version, "unknown"))))
+            }
             assertTrue(book.warnings.any { it.code == EpubWarningCode.DUPLICATE_DIRECTORY_ID })
         }
     }
@@ -93,7 +97,7 @@ class EpubChaptersTest {
             "Book/Setup/a.xhtml" to "<p>Alpha</p>", "Book/Setup/b.xhtml" to "<p>Beta</p>", "Book/Setup/out.xhtml" to "<p>Extra</p>"))
         EpubParser().openFile(file).use { book ->
             assertEquals(ChapterStatus.UNSUPPORTED, book.chapters.last().initialStatus)
-            val first = book.extractSelection(setOf(book.chapters.first().id))
+            val first = book.extractChapters(setOf(book.chapters.first().id))
             assertEquals("Alpha", first.text)
             assertEquals(EpubSelectionStatus.PARTIAL, first.selection.status)
             assertEquals(ChapterStatus.PARTIAL, first.selection.unavailable.values.single())
@@ -109,7 +113,7 @@ class EpubChaptersTest {
             "Book/Setup/a.xhtml" to "<p id='child'>Child</p><p id='other'>Other</p><p id='parent'>Late parent</p>"))
         EpubParser().openFile(file).use { book ->
             val parent = book.chapters.first()
-            val result = book.extractSelection(setOf(parent.id))
+            val result = book.extractChapters(setOf(parent.id))
             assertEquals("Child\n\n", result.text)
             assertEquals(EpubSelectionStatus.PARTIAL, result.selection.status)
             assertTrue(result.selection.warnings.any { it.code == EpubWarningCode.OUT_OF_ORDER && it.chapterId == parent.id })
@@ -123,8 +127,8 @@ class EpubChaptersTest {
             "Book/Setup/empty.xhtml" to "<img alt='' src='cover.png'>"))
         EpubParser().openFile(file).use { book ->
             val ids = book.chapters.map { it.id }
-            assertEquals("Repeat\n\nRepeat", book.extractSelection(ids.take(2).toSet()).text)
-            assertEquals(EpubSelectionStatus.NO_TEXT, book.extractSelection(setOf(ids.last())).selection.status)
+            assertEquals("Repeat\n\nRepeat", book.extractChapters(ids.take(2).toSet()).text)
+            assertEquals(EpubSelectionStatus.NO_TEXT, book.extractChapters(setOf(ids.last())).selection.status)
             assertEquals(ChapterLength.Empty, book.countChapter(ids.last()).length)
         }
     }

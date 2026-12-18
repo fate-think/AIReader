@@ -1,6 +1,7 @@
 package me.aireader.app.epub
 
 import me.aireader.app.DocumentCapacity
+import java.util.Collections
 import java.util.UUID
 
 data class EpubLimits(
@@ -63,9 +64,11 @@ enum class EpubSpineProblem { UNMAPPED_ID, MISSING_RESOURCE, UNSUPPORTED_MEDIA, 
 
 enum class EpubDirectory { NAV, NCX, SPINE }
 
+@ConsistentCopyVisibility
 data class EpubDirectoryVersion internal constructor(val sessionId: UUID, val revision: Int)
 data class EpubDirectorySnapshot(val version: EpubDirectoryVersion, val source: EpubDirectory,
-                                 val chapters: List<EpubChapterNode>, val validated: Boolean)
+                                 val chapters: List<EpubChapterNode>, val validated: Boolean,
+                                 val warnings: List<EpubWarning>)
 
 data class ChapterTarget(val resourcePath: String, val fragmentId: String? = null)
 
@@ -119,12 +122,24 @@ enum class EpubCapacity { FITS_EDITOR, NEEDS_SPLIT, EXCEEDS_TOTAL, UNKNOWN }
 data class EpubResourceFailure(val spineIndex: Int, val path: String?, val error: EpubError,
                                val spineProblem: EpubSpineProblem? = null)
 
+@ConsistentCopyVisibility
 data class EpubTextUnitId internal constructor(val version: EpubDirectoryVersion, internal val key: String)
 /** Ranges describe a parser-issued unit. Selection requests pass its ID back to the session. */
 data class EpubTextUnit(val id: EpubTextUnitId, val chapterId: String?, val ranges: List<ChapterRange>,
                        val status: ChapterStatus, val warnings: List<EpubWarning>,
                        val sharesStart: Boolean = false)
-data class EpubUnitSelection(val version: EpubDirectoryVersion, val unitIds: Set<EpubTextUnitId>)
+/** Captures the selection when it is constructed, including when a caller passes a mutable set. */
+class EpubUnitSelection(val version: EpubDirectoryVersion, unitIds: Set<EpubTextUnitId>) {
+    val unitIds: Set<EpubTextUnitId> = immutableSet(unitIds)
+
+    fun copy(version: EpubDirectoryVersion = this.version, unitIds: Set<EpubTextUnitId> = this.unitIds) =
+        EpubUnitSelection(version, unitIds)
+
+    override fun equals(other: Any?): Boolean =
+        other is EpubUnitSelection && version == other.version && unitIds == other.unitIds
+
+    override fun hashCode(): Int = 31 * version.hashCode() + unitIds.hashCode()
+}
 
 data class EpubResourceSlice(val spineIndex: Int, val start: Int, val endExclusive: Int)
 /** Length counts the known output, including separators. Check completeness before treating it as a total. */
@@ -133,15 +148,19 @@ data class EpubSelection(val chapterIds: Set<String>, val slices: List<EpubResou
                          val unavailable: Map<String, ChapterStatus>, val warnings: List<EpubWarning>,
                          val completeness: EpubCompleteness, val capacity: EpubCapacity,
                          val failedResources: List<EpubResourceFailure>, val version: EpubDirectoryVersion,
-                         val coversAllLinearPositions: Boolean) {
+                         val coversAllLinearPositions: Boolean, val request: EpubUnitSelection) {
     val utf16Length get() = length.utf16Length
     val displayCharacterCount get() = length.displayCharacterCount
     val characters get() = utf16Length
     val canUseSingleEditor get() = completeness == EpubCompleteness.COMPLETE && capacity == EpubCapacity.FITS_EDITOR
 }
-/** The preview can contain safe partial text. Complete imports consume [completeText]. */
+/** Result snapshot, valid as a value after the session closes. The preview can contain safe partial text. */
 data class EpubExtraction(val selection: EpubSelection, val text: String?) {
-    val completeText get() = text.takeIf { selection.completeness == EpubCompleteness.COMPLETE }
+    val completeText get() = text?.takeIf {
+        it.isNotEmpty() && selection.completeness == EpubCompleteness.COMPLETE &&
+            (selection.capacity == EpubCapacity.FITS_EDITOR || selection.capacity == EpubCapacity.NEEDS_SPLIT) &&
+            it.length.toLong() == selection.utf16Length
+    }
 }
 data class EpubSupplement(val title: String, val slice: EpubResourceSlice, val unit: EpubTextUnit)
 data class EpubSupplementScan(val version: EpubDirectoryVersion, val entries: List<EpubSupplement>,
@@ -150,3 +169,5 @@ data class EpubSupplementScan(val version: EpubDirectoryVersion, val entries: Li
 
 internal val contentTypes = setOf("application/xhtml+xml", "text/html")
 internal fun warningsCopy(warnings: Collection<EpubWarning>) = warnings.distinct()
+internal fun <T> immutableList(values: Collection<T>): List<T> = Collections.unmodifiableList(ArrayList(values))
+internal fun <T> immutableSet(values: Collection<T>): Set<T> = Collections.unmodifiableSet(LinkedHashSet(values))

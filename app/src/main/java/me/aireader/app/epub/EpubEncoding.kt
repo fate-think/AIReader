@@ -7,7 +7,7 @@ import java.nio.charset.CodingErrorAction
 
 internal object EpubEncoding {
     private val xmlDeclaration = Regex(
-        """<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(['"])1\.[01]\1(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(['"])([A-Za-z][A-Za-z0-9._-]*)\2)?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(['"])(?:yes|no)\4)?[ \t\r\n]*\?>"""
+        """<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(['"])1\.0\1(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(['"])([A-Za-z][A-Za-z0-9._-]*)\2)?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(['"])(?:yes|no)\4)?[ \t\r\n]*\?>"""
     )
     private val htmlTag = Regex("""</?([a-z][a-z0-9:-]*)(?=\s|/?>)""", RegexOption.IGNORE_CASE)
     private val attribute = Regex("""([^\s=/<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""")
@@ -22,7 +22,7 @@ internal object EpubEncoding {
             fun probe(size: Int) = String(bytes, skip, minOf(bytes.size - skip, size), probeCharset)
             val declarations = if (html) htmlDeclarations(probe(1024), check) else {
                 val head = probe(256)
-                if (!head.startsWith("<?xml") || head.getOrNull(5)?.isWhitespace() != true) emptyList()
+                if (!startsXmlDeclaration(head)) emptyList()
                 else listOfNotNull(readXmlDeclaration(if ("?>" in head) head else probe(bytes.size)))
             }
             val declared = declarations.map { Charset.forName(it) }
@@ -36,6 +36,7 @@ internal object EpubEncoding {
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
                 .decode(ByteBuffer.wrap(bytes, skip, bytes.size - skip)).toString()
             if ('\u0000' in value) throw EpubException(error, path)
+            if (!html && startsXmlDeclaration(value)) readXmlDeclaration(value)
             check()
             return value
         } catch (failure: CharacterCodingException) {
@@ -43,6 +44,13 @@ internal object EpubEncoding {
         } catch (failure: IllegalArgumentException) {
             throw EpubException(error, path, failure)
         }
+    }
+
+    private fun startsXmlDeclaration(text: String): Boolean {
+        if (!text.startsWith("<?xml")) return false
+        val next = text.getOrNull(5)
+        // Recognize declaration candidates before applying XML 1.0 syntax, including XML 1.1 whitespace.
+        return next == null || next == '?' || next == '\u0085' || next.isWhitespace()
     }
 
     private fun readXmlDeclaration(probe: String): String? {
@@ -80,10 +88,8 @@ internal object EpubEncoding {
             if (tag == null) continue
             val name = tag.groupValues[1].lowercase()
             if (name == "body" || name == "head" && probe[start + 1] == '/') break
-            if (name in setOf("script", "style", "title", "textarea")) {
-                val close = probe.indexOf("</$name", offset, ignoreCase = true)
-                if (close < 0) break
-                val closeEnd = probe.indexOf('>', close)
+            if (probe[start + 1] != '/' && name in setOf("script", "style", "title", "textarea")) {
+                val closeEnd = rawTextEnd(probe, name, offset)
                 if (closeEnd < 0) break
                 offset = closeEnd + 1
             }
@@ -99,6 +105,22 @@ internal object EpubEncoding {
             }
         }
         return declarations
+    }
+
+    private fun rawTextEnd(text: String, name: String, offset: Int): Int {
+        var from = offset
+        while (true) {
+            val candidate = text.indexOf("</", from)
+            if (candidate < 0) return -1
+            val nameStart = candidate + 2
+            val afterName = nameStart + name.length
+            val delimiter = text.getOrNull(afterName) ?: return -1
+            if (delimiter in " \t\r\n\u000C/>" && name.indices.all {
+                    val actual = text[nameStart + it]
+                    actual == name[it] || actual == name[it].uppercaseChar()
+                }) return tagEnd(text, afterName)
+            from = nameStart
+        }
     }
 
     private fun tagEnd(text: String, start: Int): Int {

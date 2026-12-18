@@ -21,7 +21,7 @@ class EpubContainerTest {
             assertEquals(EpubMetadata("Book Title", listOf("A", "B"), "3.0", "zh", file.name), book.metadata)
             assertEquals(EpubDirectory.SPINE, book.directorySource)
             assertEquals("Heading", book.resolveChapters().single().title)
-            assertEquals("Heading\n\n正文", book.extractSelection(setOf(book.chapters.single().id)).text)
+            assertEquals("Heading\n\n正文", book.extractChapters(setOf(book.chapters.single().id)).text)
             assertTrue(book.warnings.any { it.code == EpubWarningCode.NONSTANDARD_MIMETYPE })
             assertTrue(book.warnings.any { it.code == EpubWarningCode.ALTERNATE_PACKAGE })
         }
@@ -74,7 +74,7 @@ class EpubContainerTest {
         expect(EpubError.LIMIT) { EpubParser(EpubLimits(metadataBytes = 32)).openFile(file) }
         expect(EpubError.LIMIT) { EpubParser(EpubLimits(taskBytes = 128)).openFile(file) }
         EpubParser(EpubLimits(selectionChars = 2)).openFile(file).use { book ->
-            val result = book.extractSelection(setOf(book.chapters.single().id))
+            val result = book.extractChapters(setOf(book.chapters.single().id))
             assertEquals(EpubSelectionStatus.TOO_LARGE, result.selection.status)
             assertNull(result.text)
             assertEquals("Heading\n\n正文".length.toLong(), result.selection.characters)
@@ -96,7 +96,7 @@ class EpubContainerTest {
         val file = fixture(temp.newFile(), opf, contents + mapOf("Book/Setup/notes.xhtml" to "protected",
             "Book/Setup/font.otf" to "font", "META-INF/encryption.xml" to encrypted))
         EpubParser().openFile(file).use { book ->
-            val result = book.extractSelection(book.chapters.map { it.id }.toSet())
+            val result = book.extractChapters(book.chapters.map { it.id }.toSet())
             assertEquals("Heading\n\n正文", result.text)
             assertEquals(EpubSelectionStatus.PARTIAL, result.selection.status)
             assertEquals(ChapterStatus.ENCRYPTED, result.selection.unavailable[book.chapters.last().id])
@@ -118,7 +118,7 @@ class EpubContainerTest {
         val fallback = fixture(temp.newFile(), opf, resources + mapOf("META-INF/encryption.xml" to encryption(TOC_PATH)))
         EpubParser().openFile(fallback).use { book ->
             assertEquals(EpubDirectory.NCX, book.directorySource)
-            assertEquals("Heading\n\n正文", book.extractSelection(setOf(book.chapters.single().id)).text)
+            assertEquals("Heading\n\n正文", book.extractChapters(setOf(book.chapters.single().id)).text)
         }
         expect(EpubError.ENCRYPTED) {
             EpubParser().openFile(fixture(temp.newFile(), opf, resources +
@@ -134,13 +134,14 @@ class EpubContainerTest {
         val other = parser.openStream(directory, "Other.epub") { file.inputStream() }
         assertEquals(2, directory.listFiles()!!.size)
         val ids = live.chapters.map { it.id }.toSet()
-        val first = live.extractSelection(ids)
-        assertEquals(first, live.extractSelection(ids))
+        val request = live.selectChapters(ids)
+        val first = live.extractSelection(request)
+        assertEquals(first, live.extractSelection(request))
         live.close()
         live.close()
         assertEquals(1, directory.listFiles()!!.size)
-        expect(EpubError.CLOSED) { live.countSelection(ids) }
-        assertEquals(first.text, other.extractSelection(ids).text)
+        expect(EpubError.CLOSED) { live.countSelection(request) }
+        assertEquals(first.text, other.extractChapters(ids).text)
         other.close()
         expect(EpubError.ACCESS) {
             parser.openStream(directory, "Unreadable") { object : InputStream() {

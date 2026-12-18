@@ -82,14 +82,14 @@ class EpubFormatRegressionTest {
             assertEquals(EpubDirectory.NAV, book.validateDirectory().source)
             val chapter = book.chapters.single()
             assertEquals("Début", chapter.title)
-            assertEquals("正文 �", book.extractSelection(setOf(chapter.id)).completeText)
+            assertEquals("正文 �", book.extractChapters(setOf(chapter.id)).completeText)
         }
         val fallback = fixture(temp.newFile(), opf, emptyMap(),
             raw = raw + (TOC_PATH to ("\uFEFF" + nav).toByteArray()))
         EpubParser().openFile(fallback).use { book ->
             assertEquals(EpubDirectory.NCX, book.validateDirectory().source)
             assertEquals("旧目录", book.chapters.single().title)
-            assertEquals("正文 �", book.extractSelection(setOf(book.chapters.single().id)).completeText)
+            assertEquals("正文 �", book.extractChapters(setOf(book.chapters.single().id)).completeText)
             assertTrue(book.warnings.any { it.code == EpubWarningCode.INVALID_DIRECTORY && it.resource == TOC_PATH })
         }
     }
@@ -113,13 +113,113 @@ class EpubFormatRegressionTest {
         val file = fixture(temp.newFile(), opf, emptyMap(), raw = mapOf("Book/Setup/same.xhtml" to payload))
         EpubParser().openFile(file).use { book ->
             val (html, xml) = book.chapters.map { it.id }
-            assertEquals("Café", book.extractSelection(setOf(html)).completeText)
-            val result = book.extractSelection(setOf(html, xml))
+            assertEquals("Café", book.extractChapters(setOf(html)).completeText)
+            val result = book.extractChapters(setOf(html, xml))
             assertEquals("Café", result.text)
             assertNull(result.completeText)
             assertEquals(EpubCompleteness.PARTIAL, result.selection.completeness)
             assertEquals(EpubError.INVALID_CONTENT, result.selection.failedResources.single().error)
             assertEquals(1, result.selection.failedResources.single().spineIndex)
         }
+    }
+
+    @Test fun xmlDeclarationVersionIsCheckedBeforeParsingTheProlog() {
+        for (header in listOf("", "<?xml version='1.0'?>\n", "<?xml-stylesheet type='text/css' href='book.css'?>")) {
+            val xml = header + "<root><!-- comment --><![CDATA[Text]]><?example ready?></root>"
+            assertEquals("Text", EpubXml.parse(xml.toByteArray(), "root.xml", EpubLimits()) {}.text.toString())
+        }
+        val badVersions = listOf(
+            "<?xml version='1.1'?>\n<root/>",
+            "<?xml version='1.1'?>\u0085\u2028<root/>",
+            "<?xml\u0085version='1.1'?><root/>",
+            "<?xml version='1.1'?>\n<!DOCTYPE root []><root/>",
+            "<?xml version='1.2'?><root/>",
+            "<?xml version='invalid'?><root/>"
+        )
+        for (source in badVersions) {
+            for (charset in listOf(Charsets.UTF_8, Charsets.UTF_16LE, Charsets.UTF_16BE)) {
+                val bytes = ("\uFEFF" + source).toByteArray(charset)
+                val failure = assertThrows(EpubException::class.java) {
+                    EpubXml.parse(bytes, "root.xml", EpubLimits()) {}
+                }
+                assertEquals(EpubError.INVALID_XML, failure.code)
+                assertEquals("root.xml", failure.resource)
+            }
+        }
+        assertEquals("Text", indexEpubText("<?xml version='1.1'?><p>Text</p>".toByteArray(),
+            "compat.html", EpubLimits(), html = true) {}.text)
+    }
+
+    @Test fun versionOneOneMetadataIsRejectedOrFallsBackByResourceRole() = runBlocking {
+        val xml11 = "<?xml version='1.1'?>\n"
+        val navItem = item("nav", "../Navigation/contents.html", extra = "properties='nav'")
+        val ncxItem = item("ncx", "../Navigation/toc-custom.ncx", "application/x-dtbncx+xml")
+        val opf = packageXml(navItem + ncxItem + item("a", "a.xhtml"), ref("a"))
+        val bodyPath = "Book/Setup/a.xhtml"
+        val toc = nav(link("../Setup/a.xhtml#a", "Nav"))
+        val legacy = ncx(point("a", "Legacy", "../Setup/a.xhtml#a"))
+        val resources = mapOf(TOC_PATH to toc, NCX_PATH to legacy, bodyPath to "<p id='a'>Text</p>")
+        val invalidMetadata = mapOf(
+            "META-INF/container.xml" to xml11 + "<container/>",
+            PACKAGE_PATH to xml11 + opf,
+            "META-INF/encryption.xml" to xml11 + "<encryption/>"
+        )
+        for ((path, xml) in invalidMetadata) {
+            val file = fixture(temp.newFile(), opf, resources, raw = mapOf(path to xml.toByteArray()))
+            val failure = runCatching { EpubParser().openFile(file).close() }.exceptionOrNull() as? EpubException
+            assertEquals(EpubError.INVALID_XML, failure?.code)
+            assertEquals(path, failure?.resource)
+        }
+        for (validNcx in listOf(true, false)) {
+            val ncxText = if (validNcx) legacy else xml11 + legacy
+            val file = fixture(temp.newFile(), opf, resources + (TOC_PATH to xml11 + toc) + (NCX_PATH to ncxText))
+            EpubParser().openFile(file).use { book ->
+                val snapshot = book.validateDirectory()
+                assertEquals(if (validNcx) EpubDirectory.NCX else EpubDirectory.SPINE, snapshot.source)
+                val invalid = snapshot.warnings.filter { it.code == EpubWarningCode.INVALID_DIRECTORY }.map { it.resource }
+                assertEquals(if (validNcx) listOf(TOC_PATH) else listOf(TOC_PATH, NCX_PATH), invalid)
+                assertEquals("Text", book.extractChapters(setOf(snapshot.chapters.single().id)).completeText)
+                assertTrue(book.scanSupplements().complete)
+            }
+        }
+        val invalidBody = fixture(temp.newFile(), opf, resources + (bodyPath to xml11 + resources.getValue(bodyPath)))
+        EpubParser().openFile(invalidBody).use { book ->
+            val directory = book.validateDirectory()
+            assertEquals(EpubDirectory.SPINE, directory.source)
+            val result = book.extractChapters(setOf(directory.chapters.single().id))
+            assertEquals(EpubCompleteness.UNAVAILABLE, result.selection.completeness)
+            assertEquals(listOf(EpubResourceFailure(0, bodyPath, EpubError.INVALID_CONTENT)), result.selection.failedResources)
+            assertNull(result.completeText)
+        }
+    }
+
+    @Test fun htmlCharsetScanSkipsRawTextUntilACompleteMatchingEndTag() {
+        for (tag in listOf("script", "style", "title", "textarea")) {
+            for (suffix in listOf(">", " \t>", "/>", " data-value='>'>")) {
+                val html = "<head><!-- <meta charset='comment-codec'> -->" +
+                    "<$tag>Raw</${tag}Example><meta charset='fake-codec'></${tag.uppercase()}$suffix" +
+                    "<meta charset='ISO-8859-1'></head><body><p>Café</p></body>"
+                val bytes = html.toByteArray(Charsets.ISO_8859_1)
+                assertEquals(html, EpubEncoding.decode(bytes, "compat.html", EpubError.INVALID_CONTENT, html = true) {})
+                assertEquals("Café", indexEpubText(bytes, "compat.html", EpubLimits(), html = true) {}.text)
+            }
+        }
+    }
+
+    @Test fun htmlCharsetScanRequiresTheEndDelimiterWithinTheProbeWindow() {
+        val meta = "<meta charset='ISO-8859-1'>"
+        val end = "</script>$meta"
+        fun prefix(length: Int) = "<script>" + "x".repeat(length - "<script>".length)
+        val recognized = prefix(1024 - end.length) + end + "<p>Café</p>"
+        assertEquals(recognized, EpubEncoding.decode(recognized.toByteArray(Charsets.ISO_8859_1),
+            "compat.html", EpubError.INVALID_CONTENT, html = true) {})
+        for (suffix in listOf(end, "</scriptExample>$meta</script>", "</script data-value='>'>$meta")) {
+            val truncated = prefix(1021) + suffix + "<p>Café</p>"
+            assertEquals(truncated, EpubEncoding.decode(truncated.toByteArray(), "compat.html", EpubError.INVALID_CONTENT,
+                html = true) {})
+        }
+        val truncatedMeta = prefix(1025 - end.length) + end + "<p>Café</p>"
+        assertEquals(truncatedMeta, EpubEncoding.decode(truncatedMeta.toByteArray(), "compat.html", EpubError.INVALID_CONTENT,
+            html = true) {})
     }
 }
