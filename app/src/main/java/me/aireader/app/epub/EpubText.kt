@@ -1,7 +1,5 @@
 package me.aireader.app.epub
 
-import java.io.ByteArrayInputStream
-import java.io.IOException
 import java.util.Locale
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -12,19 +10,18 @@ import org.jsoup.parser.Parser
 
 internal val Element.epubTag: String get() = tagName().substringAfter(':').lowercase(Locale.ROOT)
 
-internal fun parseEpubHtml(bytes: ByteArray, path: String, limits: EpubLimits, check: () -> Unit): Document {
+internal fun parseEpubHtml(bytes: ByteArray, path: String, limits: EpubLimits, html: Boolean = false, check: () -> Unit): Document {
     check()
+    val decoded = EpubEncoding.decode(bytes, path, EpubError.INVALID_CONTENT, html, check)
     // Bound markup density before building the DOM. A second pass checks actual nodes and depth.
     var markup = 0
-    for (i in bytes.indices) {
+    for (i in decoded.indices) {
         if (i % 8192 == 0) check()
-        if (bytes[i] == 0x3c.toByte() && ++markup > limits.nodes) throw EpubException(EpubError.LIMIT, path)
+        if (decoded[i] == '<' && ++markup > limits.nodes) throw EpubException(EpubError.LIMIT, path)
     }
     val parser = Parser.htmlParser().setMaxDepth(limits.domDepth + 16)
     val document = try {
-        ByteArrayInputStream(bytes).use { Jsoup.parse(it, EpubXml.encoding(bytes), "", parser) }
-    } catch (failure: IOException) {
-        throw EpubException(EpubError.INVALID_CONTENT, path, failure)
+        Jsoup.parse(decoded, "", parser)
     } catch (failure: IllegalArgumentException) {
         throw EpubException(EpubError.INVALID_CONTENT, path, failure)
     }
@@ -58,8 +55,8 @@ private val headings = setOf("h1", "h2", "h3", "h4", "h5", "h6")
 private val ignored = setOf("head", "title", "script", "style", "link", "iframe", "object", "embed", "audio", "video",
     "svg", "template", "noscript", "annotation", "annotation-xml", "input", "select", "textarea")
 
-internal fun indexEpubText(bytes: ByteArray, path: String, limits: EpubLimits, check: () -> Unit): IndexedEpubText {
-    val dom = parseEpubHtml(bytes, path, limits, check)
+internal fun indexEpubText(bytes: ByteArray, path: String, limits: EpubLimits, html: Boolean = false, check: () -> Unit): IndexedEpubText {
+    val dom = parseEpubHtml(bytes, path, limits, html, check)
     val body = dom.body()
     return EpubTextBuilder(path, limits, check).build(body, dom.title())
 }
@@ -189,8 +186,8 @@ private class EpubTextBuilder(private val path: String, private val limits: Epub
         }
         lineBreaks = 0
         space = false
-        if (format.quotes > 0 && (text.isEmpty() || trailingBreaks > 0)) append("> ".repeat(format.quotes))
         bindAnchors()
+        if (format.quotes > 0 && (text.isEmpty() || trailingBreaks > 0)) append("> ".repeat(format.quotes))
     }
 
     private fun words(value: String, format: Format) {
@@ -202,7 +199,10 @@ private class EpubTextBuilder(private val path: String, private val limits: Epub
                 space = true
                 start++
             } else {
-                while (end < value.length && value[end] !in " \t\n\r\u000C") end++
+                while (end < value.length && value[end] !in " \t\n\r\u000C") {
+                    end++
+                    if (end % 8192 == 0) check()
+                }
                 beforeText(format)
                 append(value, start, end)
                 start = end

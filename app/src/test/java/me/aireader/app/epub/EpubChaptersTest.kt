@@ -61,12 +61,14 @@ class EpubChaptersTest {
 
     @Test fun groupingUsesAUnionAndAliasesShareTheSameStart() = runBlocking {
         val file = fixture(temp.newFile(), packageXml(item("ncx", "../Navigation/toc-custom.ncx", NCX_TEST) +
-            item("body", "../Text/a.xhtml"), ref("body"), version = "2.0", toc = "toc='ncx'"),
+            item("body", "../Text/a.xhtml") + item("tail", "../Text/tail.xhtml"), ref("body") + ref("tail"),
+            version = "2.0", toc = "toc='ncx'"),
             mapOf(NCX_PATH to ncx(
                 point("duplicate", "Section", children = point("duplicate", "Same label", "../Text/a.xhtml#a",
                     point("", "", "../Text/a.xhtml#a")) + point("last", "Same label", "../Text/a.xhtml#c")) +
-                    point("middle", "Middle", "../Text/a.xhtml#b") + point("missing", "Missing", "../Text/a.xhtml#missing")),
-                "Book/Text/a.xhtml" to html("<p id='a'>Alpha</p><p id='b'>Beta</p><p id='c'>Gamma</p>")))
+                    point("middle", "Middle", "../Text/a.xhtml#b") + point("missing", "Missing", "../Text/tail.xhtml#missing")),
+                "Book/Text/a.xhtml" to html("<p id='a'>Alpha</p><p id='b'>Beta</p><p id='c'>Gamma</p>"),
+                "Book/Text/tail.xhtml" to html("<p>Unknown tail</p>")))
         EpubParser().openFile(file).use { book ->
             val section = book.chapters[0]
             val alias = section.children[0].children.single()

@@ -1,10 +1,6 @@
 package me.aireader.app.epub
 
 import java.io.StringReader
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import javax.xml.parsers.SAXParserFactory
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
@@ -22,44 +18,45 @@ internal class EpubXmlNode(val name: String, val namespace: String, private val 
 }
 
 internal object EpubXml {
-    private val declaration = Regex("""^<\?xml\s+[^?]{0,500}\bencoding\s*=\s*['"]([A-Za-z][\w.-]*)['"]""")
-    private val quoted = """(?:"[^"<>\[\]]*"|'[^'<>\[\]]*')"""
+    private val quoted = """(?:"[^"]*"|'[^']*')"""
     private val oldDoctype = Regex(
-        """<!DOCTYPE\s+[A-Za-z_][\w:.-]*(?:\s+SYSTEM\s+$quoted|\s+PUBLIC\s+$quoted\s+$quoted)?\s*>"""
+        """<!DOCTYPE[ \t\r\n]+[A-Za-z_][\w:.-]*(?:[ \t\r\n]+SYSTEM[ \t\r\n]+$quoted|[ \t\r\n]+PUBLIC[ \t\r\n]+$quoted[ \t\r\n]+$quoted)?[ \t\r\n]*>"""
     )
 
-    fun encoding(bytes: ByteArray): String? {
-        if (bytes.size >= 2) {
-            val a = bytes[0].toInt() and 255
-            val b = bytes[1].toInt() and 255
-            if (a == 255 && b == 254 || a == 60 && b == 0) return "UTF-16LE"
-            if (a == 254 && b == 255 || a == 0 && b == 60) return "UTF-16BE"
+    private fun withoutLegacyDoctype(text: String, path: String, check: () -> Unit): String {
+        var offset = 0
+        var declaration: IntRange? = null
+        fun past(marker: String, start: Int): Int {
+            val end = text.indexOf(marker, start)
+            if (end < 0) throw EpubException(EpubError.INVALID_XML, path)
+            return end + marker.length
         }
-        if (bytes.size >= 3 && bytes[0] == 0xef.toByte() && bytes[1] == 0xbb.toByte() &&
-            bytes[2] == 0xbf.toByte()) return "UTF-8"
-        return declaration.find(String(bytes, 0, minOf(bytes.size, 512), Charsets.ISO_8859_1))?.groupValues?.get(1)
+        // Only the document prolog can contain a DTD. Leave element data, CDATA and comments intact.
+        while (offset < text.length) {
+            check()
+            when {
+                text[offset] in " \t\r\n" -> {
+                    do {
+                        offset++
+                        if (offset % 8192 == 0) check()
+                    } while (offset < text.length && text[offset] in " \t\r\n")
+                }
+                text.startsWith("<!--", offset) -> offset = past("-->", offset + 4)
+                text.startsWith("<?", offset) -> offset = past("?>", offset + 2)
+                text.startsWith("<!DOCTYPE", offset) -> {
+                    if (declaration != null) throw EpubException(EpubError.UNSAFE_XML, path)
+                    declaration = oldDoctype.matchAt(text, offset)?.range ?: throw EpubException(EpubError.UNSAFE_XML, path)
+                    offset = declaration.last + 1
+                }
+                else -> break
+            }
+        }
+        return declaration?.let { text.replaceRange(it.first, it.last + 1, " ") } ?: text
     }
 
     fun parse(bytes: ByteArray, path: String, limits: EpubLimits, check: () -> Unit): EpubXmlNode {
-        val text = try {
-            Charset.forName(encoding(bytes) ?: "UTF-8").newDecoder()
-                .onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
-                .decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF")
-        } catch (failure: CharacterCodingException) {
-            throw EpubException(EpubError.INVALID_XML, path, failure)
-        } catch (failure: IllegalArgumentException) {
-            throw EpubException(EpubError.INVALID_XML, path, failure)
-        }
-
-        // SAX only receives characters after removing a simple legacy declaration.
-        // With no DTD or schema, built-in and numeric XML references need no resolver.
-        val marker = text.indexOf("<!DOCTYPE")
-        val input = if (marker < 0) text else {
-            val match = oldDoctype.matchAt(text, marker) ?: throw EpubException(EpubError.UNSAFE_XML, path)
-            if (text.indexOf("<!DOCTYPE", match.range.last + 1) >= 0) throw EpubException(EpubError.UNSAFE_XML, path)
-            text.replaceRange(match.range.first, match.range.last + 1, " ")
-        }
-        if ("<!DOCTYPE" in input) throw EpubException(EpubError.UNSAFE_XML, path)
+        val text = EpubEncoding.decode(bytes, path, EpubError.INVALID_XML, html = false, check = check)
+        val input = withoutLegacyDoctype(text, path, check)
         var root: EpubXmlNode? = null
         val stack = ArrayList<EpubXmlNode>()
         var nodes = 0

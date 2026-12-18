@@ -1,6 +1,7 @@
 package me.aireader.app.epub
 
 import me.aireader.app.DocumentCapacity
+import java.util.UUID
 
 data class EpubLimits(
     val archiveBytes: Long = 100L * 1024 * 1024,
@@ -32,7 +33,7 @@ data class EpubLimits(
 
 enum class EpubError {
     ACCESS, INVALID_ARCHIVE, INVALID_PACKAGE, UNSUPPORTED, UNSAFE_PATH, UNSAFE_XML,
-    INVALID_XML, INVALID_CONTENT, LIMIT, MISSING_RESOURCE, ENCRYPTED, CLOSED
+    INVALID_XML, INVALID_CONTENT, LIMIT, MISSING_RESOURCE, ENCRYPTED, CLOSED, STALE_SELECTION
 }
 
 class EpubException(val code: EpubError, val resource: String? = null, cause: Throwable? = null) :
@@ -43,10 +44,11 @@ enum class EpubWarningCode {
     DUPLICATE_SPINE_RESOURCE, MULTIPLE_DIRECTORIES, DIRECTORY_FALLBACK, INVALID_DIRECTORY,
     INVALID_TARGET, DUPLICATE_DIRECTORY_ID, MISSING_TITLE, SHARED_START, OUT_OF_ORDER,
     DUPLICATE_ANCHOR, MISSING_ANCHOR, UNSUPPORTED_TARGET, NO_TEXT, UNREADABLE_CONTENT, INFERRED_END,
-    FONT_OBFUSCATION, ENCRYPTED_RESOURCE
+    FONT_OBFUSCATION, ENCRYPTED_RESOURCE, UNRELIABLE_BOUNDARY
 }
 
-data class EpubWarning(val code: EpubWarningCode, val resource: String? = null, val chapterId: String? = null)
+data class EpubWarning(val code: EpubWarningCode, val resource: String? = null, val chapterId: String? = null,
+                       val relatedChapterId: String? = null)
 
 data class EpubMetadata(val title: String, val authors: List<String>, val version: String,
                         val language: String?, val displayName: String)
@@ -55,9 +57,15 @@ data class EpubManifestItem(val id: String, val href: String, val path: String, 
                             val properties: Set<String>, val fallback: String?)
 
 data class EpubSpineItem(val index: Int, val manifestId: String, val path: String?, val mediaType: String?,
-                         val linear: Boolean)
+                         val linear: Boolean, val problem: EpubSpineProblem? = null)
+
+enum class EpubSpineProblem { UNMAPPED_ID, MISSING_RESOURCE, UNSUPPORTED_MEDIA, BROKEN_FALLBACK, FALLBACK_CYCLE, ENCRYPTED }
 
 enum class EpubDirectory { NAV, NCX, SPINE }
+
+data class EpubDirectoryVersion internal constructor(val sessionId: UUID, val revision: Int)
+data class EpubDirectorySnapshot(val version: EpubDirectoryVersion, val source: EpubDirectory,
+                                 val chapters: List<EpubChapterNode>, val validated: Boolean)
 
 data class ChapterTarget(val resourcePath: String, val fragmentId: String? = null)
 
@@ -75,30 +83,70 @@ data class ChapterRange(val start: BookPosition, val endExclusive: BookPosition,
 }
 
 enum class ChapterStatus {
-    UNRESOLVED, GROUP, AVAILABLE, PARTIAL, INVALID_TARGET, MISSING_RESOURCE, UNSUPPORTED, ENCRYPTED, NO_TEXT
+    UNRESOLVED, GROUP, AVAILABLE, PARTIAL, INVALID_TARGET, MISSING_RESOURCE, UNSUPPORTED, ENCRYPTED, NO_TEXT,
+    UNRELIABLE_BOUNDARY
 }
+
+enum class EpubBoundaryKind {
+    EXACT, INFERRED, BOOK_END, MISSING_ANCHOR, DUPLICATE_ANCHOR, MISSING_RESOURCE, UNSUPPORTED, ENCRYPTED, UNKNOWN
+}
+
+data class EpubBoundary(val kind: EpubBoundaryKind, val position: BookPosition? = null,
+                        val chapterId: String? = null)
+
+data class EpubTextLength(val utf16Length: Long, val displayCharacterCount: Long)
 
 sealed interface ChapterLength {
     data object Unknown : ChapterLength
     data object Empty : ChapterLength
-    data class Counted(val characters: Long) : ChapterLength
+    data class Counted(val utf16Length: Long, val displayCharacterCount: Long = utf16Length) : ChapterLength
+    data class Partial(val known: EpubTextLength) : ChapterLength
     data class Failed(val status: ChapterStatus) : ChapterLength
 }
 
 data class EpubResolvedChapter(val id: String, val title: String, val status: ChapterStatus,
                                val ranges: List<ChapterRange>, val introduction: ChapterRange? = null,
                                val warnings: List<EpubWarning> = emptyList(),
-                               val length: ChapterLength = ChapterLength.Unknown)
+                               val length: ChapterLength = ChapterLength.Unknown,
+                               val startBoundary: EpubBoundary? = null, val endBoundary: EpubBoundary? = null,
+                               val capacity: EpubCapacity? = null, val version: EpubDirectoryVersion? = null,
+                               val failedResources: List<EpubResourceFailure> = emptyList())
 
 enum class EpubSelectionStatus { COMPLETE, PARTIAL, NO_TEXT, UNAVAILABLE, TOO_LARGE }
+enum class EpubCompleteness { COMPLETE, PARTIAL, NO_TEXT, UNAVAILABLE, UNRELIABLE_BOUNDARY }
+enum class EpubCapacity { FITS_EDITOR, NEEDS_SPLIT, EXCEEDS_TOTAL, UNKNOWN }
+
+data class EpubResourceFailure(val spineIndex: Int, val path: String?, val error: EpubError,
+                               val spineProblem: EpubSpineProblem? = null)
+
+data class EpubTextUnitId internal constructor(val version: EpubDirectoryVersion, internal val key: String)
+/** Ranges describe a parser-issued unit. Selection requests pass its ID back to the session. */
+data class EpubTextUnit(val id: EpubTextUnitId, val chapterId: String?, val ranges: List<ChapterRange>,
+                       val status: ChapterStatus, val warnings: List<EpubWarning>,
+                       val sharesStart: Boolean = false)
+data class EpubUnitSelection(val version: EpubDirectoryVersion, val unitIds: Set<EpubTextUnitId>)
 
 data class EpubResourceSlice(val spineIndex: Int, val start: Int, val endExclusive: Int)
+/** Length counts the known output, including separators. Check completeness before treating it as a total. */
 data class EpubSelection(val chapterIds: Set<String>, val slices: List<EpubResourceSlice>,
-                         val characters: Long, val status: EpubSelectionStatus,
+                         val length: EpubTextLength, val status: EpubSelectionStatus,
                          val unavailable: Map<String, ChapterStatus>, val warnings: List<EpubWarning>,
-                         val canUseSingleEditor: Boolean)
-data class EpubExtraction(val selection: EpubSelection, val text: String?)
-data class EpubSupplement(val title: String, val slice: EpubResourceSlice)
+                         val completeness: EpubCompleteness, val capacity: EpubCapacity,
+                         val failedResources: List<EpubResourceFailure>, val version: EpubDirectoryVersion,
+                         val coversAllLinearPositions: Boolean) {
+    val utf16Length get() = length.utf16Length
+    val displayCharacterCount get() = length.displayCharacterCount
+    val characters get() = utf16Length
+    val canUseSingleEditor get() = completeness == EpubCompleteness.COMPLETE && capacity == EpubCapacity.FITS_EDITOR
+}
+/** The preview can contain safe partial text. Complete imports consume [completeText]. */
+data class EpubExtraction(val selection: EpubSelection, val text: String?) {
+    val completeText get() = text.takeIf { selection.completeness == EpubCompleteness.COMPLETE }
+}
+data class EpubSupplement(val title: String, val slice: EpubResourceSlice, val unit: EpubTextUnit)
+data class EpubSupplementScan(val version: EpubDirectoryVersion, val entries: List<EpubSupplement>,
+                              val complete: Boolean, val failedResources: List<EpubResourceFailure>,
+                              val uncertainSpineIndices: Set<Int>, val warnings: List<EpubWarning>)
 
 internal val contentTypes = setOf("application/xhtml+xml", "text/html")
 internal fun warningsCopy(warnings: Collection<EpubWarning>) = warnings.distinct()

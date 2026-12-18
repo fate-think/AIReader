@@ -1,64 +1,84 @@
 package me.aireader.app.epub
 
+import java.util.Collections
 import org.jsoup.nodes.Element
 
 private const val NCX = "application/x-dtbncx+xml"
 private const val EPUB_NS = "http://www.idpf.org/2007/ops"
 
 internal data class InitialDirectory(val source: EpubDirectory, val nodes: List<EpubChapterNode>,
-                                     val warnings: List<EpubWarning>)
+                                     val warnings: List<EpubWarning>, val candidate: Int = 0,
+                                     val resource: String? = null)
 
-internal suspend fun loadDirectory(archive: EpubArchive, book: EpubPackage, limits: EpubLimits,
-                                  budget: EpubBudget): InitialDirectory {
-    val warnings = mutableListOf<EpubWarning>()
+internal data class DirectoryCandidate(val source: EpubDirectory, val item: EpubManifestItem,
+                                       val multiple: Boolean, val firstOfSource: Boolean)
+
+internal fun buildDirectoryCandidates(book: EpubPackage): List<DirectoryCandidate> {
     val explicit = book.manifest[book.tocId]?.takeIf { it.mediaType == NCX }
     val ncx = (listOfNotNull(explicit) + book.manifest.values.filter { it.mediaType == NCX }).distinct()
     val nav = book.manifest.values.filter { "nav" in it.properties && it.mediaType in contentTypes }
     val navFirst = book.metadata.version.startsWith("3")
     val candidates = if (navFirst) listOf(EpubDirectory.NAV to nav, EpubDirectory.NCX to ncx)
         else listOf(EpubDirectory.NCX to ncx, EpubDirectory.NAV to nav)
-    for ((kind, items) in candidates) {
-        if (items.size > 1) warnings.add(EpubWarning(EpubWarningCode.MULTIPLE_DIRECTORIES, items.first().path))
-        for (item in items) {
-            budget.check()
-            try {
-                if (item.path in book.encrypted) throw EpubException(EpubError.ENCRYPTED, item.path)
-                val builder = DirectoryBuilder(archive, book, item.path, kind, limits, budget.check)
-                val nodes = if (kind == EpubDirectory.NCX) {
-                    builder.ncx(readXml(archive, item.path, limits, budget))
-                } else {
-                    val dom = parseEpubHtml(archive.read(item.path, limits.metadataBytes, budget), item.path, limits, budget.check)
-                    builder.nav(dom)
-                }
-                warnings.addAll(builder.warnings)
-                if (builder.usable == 0) throw EpubException(EpubError.INVALID_CONTENT, item.path)
-                if (kind != candidates.first().first) warnings.add(EpubWarning(EpubWarningCode.DIRECTORY_FALLBACK, item.path))
-                return InitialDirectory(kind, nodes, warningsCopy(warnings))
-            } catch (failure: EpubException) {
-                if (failure.code == EpubError.LIMIT && failure.resource == null) throw failure
-                warnings.add(EpubWarning(EpubWarningCode.INVALID_DIRECTORY, item.path))
+    return candidates.flatMap { (kind, items) ->
+        items.mapIndexed { index, item -> DirectoryCandidate(kind, item, items.size > 1, index == 0) }
+    }
+}
+
+internal suspend fun loadDirectory(archive: EpubArchive, book: EpubPackage, limits: EpubLimits,
+                                  budget: EpubBudget, after: InitialDirectory? = null): InitialDirectory {
+    val warnings = after?.warnings.orEmpty().toMutableList()
+    if (after != null) warnings.add(EpubWarning(EpubWarningCode.INVALID_DIRECTORY, after.resource))
+    val preferred = if (book.metadata.version.startsWith("3")) EpubDirectory.NAV else EpubDirectory.NCX
+    val candidates = book.directoryCandidates
+    for (index in (after?.candidate ?: 0) until candidates.size) {
+        budget.check()
+        val (kind, item, multiple, firstOfSource) = candidates[index]
+        if (multiple && firstOfSource) warnings.add(EpubWarning(EpubWarningCode.MULTIPLE_DIRECTORIES, item.path))
+        val candidate = index + 1
+        try {
+            if (item.path in book.encrypted) throw EpubException(EpubError.ENCRYPTED, item.path)
+            val builder = DirectoryBuilder(archive, book, item.path, kind, candidate, limits, budget.check)
+            val nodes = if (kind == EpubDirectory.NCX) {
+                builder.ncx(readXml(archive, item.path, limits, budget))
+            } else {
+                val dom = parseEpubHtml(archive.read(item.path, limits.metadataBytes, budget), item.path, limits,
+                    item.mediaType == "text/html", budget.check)
+                builder.nav(dom)
             }
+            warnings.addAll(builder.warnings)
+            if (builder.usable == 0) throw EpubException(EpubError.INVALID_CONTENT, item.path)
+            if (candidate > 1 || kind != preferred) warnings.add(EpubWarning(EpubWarningCode.DIRECTORY_FALLBACK, item.path))
+            return InitialDirectory(kind, Collections.unmodifiableList(nodes), warningsCopy(warnings), candidate, item.path)
+        } catch (failure: EpubException) {
+            if (failure.code == EpubError.LIMIT && failure.resource == null) throw failure
+            warnings.add(EpubWarning(EpubWarningCode.INVALID_DIRECTORY, item.path))
         }
     }
     warnings.add(EpubWarning(EpubWarningCode.DIRECTORY_FALLBACK))
-    val resources = book.spine.filter { it.path != null && it.mediaType in contentTypes }
-    val linear = resources.filter { it.linear }
-    val fallback = linear.ifEmpty { resources }
+    val linear = book.spine.filter { it.linear }
+    val fallback = linear.ifEmpty { book.spine.filter { it.path != null && it.mediaType in contentTypes } }
     if (fallback.size > limits.chapters) throw EpubException(EpubError.LIMIT)
     val nodes = fallback.map { item ->
-        val path = requireNotNull(item.path)
-        EpubChapterNode("spine:${item.index}", path.substringAfterLast('/'), ChapterTarget(path), emptyList(),
-            when {
-                path in book.encrypted -> ChapterStatus.ENCRYPTED
-                path !in archive -> ChapterStatus.MISSING_RESOURCE
-                else -> ChapterStatus.UNRESOLVED
-            })
+        budget.check()
+        val path = item.path
+        val id = "spine:${item.index}"
+        val status = when {
+            item.problem == EpubSpineProblem.ENCRYPTED -> ChapterStatus.ENCRYPTED
+            path == null || item.problem == EpubSpineProblem.MISSING_RESOURCE -> ChapterStatus.MISSING_RESOURCE
+            item.problem != null -> ChapterStatus.UNSUPPORTED
+            else -> ChapterStatus.UNRESOLVED
+        }
+        if (status != ChapterStatus.UNRESOLVED) warnings.add(EpubWarning(EpubWarningCode.UNREADABLE_CONTENT, path, id))
+        EpubChapterNode(id, path?.substringAfterLast('/') ?: item.manifestId.ifBlank { id },
+            path?.let { ChapterTarget(it) }, emptyList(), status)
     }
-    return InitialDirectory(EpubDirectory.SPINE, nodes, warningsCopy(warnings))
+    return InitialDirectory(EpubDirectory.SPINE, Collections.unmodifiableList(nodes), warningsCopy(warnings))
 }
 
 private class DirectoryBuilder(private val archive: EpubArchive, book: EpubPackage, private val path: String,
-                               private val kind: EpubDirectory, private val limits: EpubLimits, private val check: () -> Unit) {
+                               private val kind: EpubDirectory, private val candidate: Int,
+                               private val limits: EpubLimits, private val check: () -> Unit) {
     private val spine = book.spine.filter { it.path != null }.groupBy { it.path }
     private val encrypted = book.encrypted
     private val ids = mutableSetOf<String>()
@@ -114,7 +134,7 @@ private class DirectoryBuilder(private val archive: EpubArchive, book: EpubPacka
     private fun allocate(depth: Int): String {
         check()
         if (depth > limits.directoryDepth || ++count > limits.chapters) throw EpubException(EpubError.LIMIT, path)
-        return "${kind.name.lowercase()}:$count"
+        return "${kind.name.lowercase()}:$candidate:$count"
     }
 
     private fun node(id: String, label: String, href: String?, base: Boolean, children: List<EpubChapterNode>): EpubChapterNode {
@@ -138,6 +158,6 @@ private class DirectoryBuilder(private val archive: EpubArchive, book: EpubPacka
             warnings.add(EpubWarning(EpubWarningCode.MISSING_TITLE, path, id))
             target?.resourcePath?.substringAfterLast('/') ?: id
         }
-        return EpubChapterNode(id, title, target, children, state)
+        return EpubChapterNode(id, title, target, Collections.unmodifiableList(children), state)
     }
 }

@@ -2,7 +2,9 @@ package me.aireader.app.epub
 
 internal data class EpubPackage(val metadata: EpubMetadata, val manifest: Map<String, EpubManifestItem>,
                                val spine: List<EpubSpineItem>, val tocId: String, val encrypted: Map<String, String>,
-                               val warnings: List<EpubWarning>)
+                               val warnings: List<EpubWarning>) {
+    val directoryCandidates by lazy { buildDirectoryCandidates(this) }
+}
 
 private const val CONTAINER = "META-INF/container.xml"
 private const val ENCRYPTION = "META-INF/encryption.xml"
@@ -30,6 +32,7 @@ internal suspend fun loadPackage(archive: EpubArchive, displayName: String, limi
     val tried = mutableSetOf<String>()
     var lastFailure: EpubException? = null
     for (candidate in roots) {
+        budget.check()
         val path = try {
             val target = xmlTarget(candidate["full-path"], candidate, null)
             if (target.fragmentId != null) throw EpubException(EpubError.INVALID_PACKAGE, CONTAINER)
@@ -42,7 +45,7 @@ internal suspend fun loadPackage(archive: EpubArchive, displayName: String, limi
         if (!tried.add(path)) continue
         try {
             if (path in inside) throw EpubException(EpubError.ENCRYPTED, path)
-            val parsed = parsePackage(readXml(archive, path, limits, budget), path, displayName, archive, inside)
+            val parsed = parsePackage(readXml(archive, path, limits, budget), path, displayName, archive, inside, budget.check)
             if (roots.size > 1) warnings.add(EpubWarning(EpubWarningCode.ALTERNATE_PACKAGE, path))
             return parsed.copy(warnings = warningsCopy(warnings + parsed.warnings))
         } catch (failure: EpubException) {
@@ -80,7 +83,7 @@ private fun encryptedResources(root: EpubXmlNode): Map<String, String> {
 }
 
 private fun parsePackage(root: EpubXmlNode, path: String, displayName: String, archive: EpubArchive,
-                         encrypted: Map<String, String>): EpubPackage {
+                         encrypted: Map<String, String>, check: () -> Unit): EpubPackage {
     if (root.name != "package" || root.namespace !in setOf(OPF, "")) throw EpubException(EpubError.INVALID_PACKAGE, path)
     val version = root["version"]
     if (version.substringBefore('.') !in setOf("2", "3")) throw EpubException(EpubError.UNSUPPORTED, path)
@@ -93,6 +96,7 @@ private fun parsePackage(root: EpubXmlNode, path: String, displayName: String, a
     val seen = mutableSetOf<String>()
     val items = root.child("manifest") ?: throw EpubException(EpubError.INVALID_PACKAGE, path)
     for (item in items.children("item")) {
+        check()
         val id = item["id"]
         if (id.isBlank() || !seen.add(id)) {
             manifest.remove(id)
@@ -112,29 +116,25 @@ private fun parsePackage(root: EpubXmlNode, path: String, displayName: String, a
         }
     }
     val spineElement = root.child("spine") ?: throw EpubException(EpubError.INVALID_PACKAGE, path)
+    val fallback = EpubFallbacks(manifest, { it in archive }, encrypted.keys, check)
     val spine = spineElement.children("itemref").mapIndexed { index, item ->
+        check()
         val id = item["idref"]
-        val original = manifest[id]
-        val visited = mutableSetOf<String>()
-        var supported = original
-        while (supported != null && (supported.mediaType !in contentTypes || supported.path !in archive) &&
-            visited.add(supported.id)) {
-            supported = supported.fallback?.let(manifest::get)
-        }
-        val resource = supported?.takeIf { it.mediaType in contentTypes } ?: original
+        val outcome = fallback.resolve(id)
+        val resource = outcome.item ?: manifest[id]
         if (resource == null || resource.path !in archive) {
             warnings.add(EpubWarning(EpubWarningCode.MISSING_SPINE_ITEM, resource?.path ?: path))
         }
-        EpubSpineItem(index, id, resource?.path, resource?.mediaType, !item["linear"].equals("no", ignoreCase = true))
+        EpubSpineItem(index, id, resource?.path, resource?.mediaType,
+            !item["linear"].equals("no", ignoreCase = true), outcome.problem)
     }
-    if (spine.none { it.mediaType in contentTypes && it.path != null && it.path in archive }) {
-        throw EpubException(EpubError.INVALID_PACKAGE, path)
-    }
+    if (spine.isEmpty()) throw EpubException(EpubError.INVALID_PACKAGE, path)
     spine.groupBy { it.path }.filter { (resource, refs) -> resource != null && refs.size > 1 }.keys.forEach {
         warnings.add(EpubWarning(EpubWarningCode.DUPLICATE_SPINE_RESOURCE, it))
     }
     val resources = manifest.values.groupBy { it.path }
     for ((resource, algorithm) in encrypted) {
+        check()
         val types = resources[resource].orEmpty().map { it.mediaType }
         val font = types.isNotEmpty() && types.all { it.startsWith("font/") ||
             it in setOf("application/vnd.ms-opentype", "application/font-sfnt", "application/font-woff",
@@ -143,4 +143,49 @@ private fun parsePackage(root: EpubXmlNode, path: String, displayName: String, a
             else EpubWarningCode.ENCRYPTED_RESOURCE, resource))
     }
     return EpubPackage(metadata, manifest.toMap(), spine, spineElement["toc"], encrypted, warningsCopy(warnings))
+}
+
+internal class EpubFallbacks(private val manifest: Map<String, EpubManifestItem>,
+                            private val exists: (String) -> Boolean, private val encrypted: Set<String>,
+                            private val check: () -> Unit) {
+    data class Outcome(val item: EpubManifestItem? = null, val problem: EpubSpineProblem? = null)
+    private val memo = mutableMapOf<String, Outcome>()
+
+    fun resolve(id: String): Outcome {
+        check()
+        if (id !in manifest) return Outcome(problem = EpubSpineProblem.UNMAPPED_ID)
+        val chain = linkedSetOf<String>()
+        var cursor = id
+        var result: Outcome
+        while (true) {
+            check()
+            val cached = memo[cursor]
+            if (cached != null) { result = cached; break }
+            if (!chain.add(cursor)) { result = Outcome(problem = EpubSpineProblem.FALLBACK_CYCLE); break }
+            val item = manifest.getValue(cursor)
+            val supported = item.mediaType in contentTypes
+            if (supported && exists(item.path)) {
+                result = Outcome(item, EpubSpineProblem.ENCRYPTED.takeIf { item.path in encrypted })
+                break
+            }
+            val next = item.fallback
+            if (next == null || next !in manifest) {
+                result = Outcome(problem = when {
+                    next != null -> EpubSpineProblem.BROKEN_FALLBACK
+                    supported -> EpubSpineProblem.MISSING_RESOURCE
+                    else -> EpubSpineProblem.UNSUPPORTED_MEDIA
+                })
+                break
+            }
+            cursor = next
+        }
+        for (visited in chain) {
+            check()
+            memo[visited] = if (visited != cursor && result.problem in setOf(
+                    EpubSpineProblem.MISSING_RESOURCE, EpubSpineProblem.UNSUPPORTED_MEDIA)) {
+                result.copy(problem = EpubSpineProblem.BROKEN_FALLBACK)
+            } else result
+        }
+        return memo.getValue(id)
+    }
 }

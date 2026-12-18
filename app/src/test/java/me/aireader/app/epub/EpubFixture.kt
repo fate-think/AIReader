@@ -39,20 +39,23 @@ internal fun point(id: String, title: String, target: String? = null, children: 
     """<navPoint id="$id"><navLabel><text>$title</text></navLabel>${target?.let { "<content src=\"$it\"/>" }.orEmpty()}$children</navPoint>"""
 
 internal fun fixture(file: File, opf: String, resources: Map<String, String>,
-                     rootfiles: List<String>? = listOf(PACKAGE_PATH), storeMime: Boolean = true): File {
+                     rootfiles: List<String>? = listOf(PACKAGE_PATH), storeMime: Boolean = true,
+                     raw: Map<String, ByteArray> = emptyMap()): File {
     val container = rootfiles?.joinToString("", prefix = """<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles>""",
         postfix = "</rootfiles></container>") { """<rootfile full-path="$it" media-type="application/oebps-package+xml"/>""" }
     val entries = linkedMapOf("mimetype" to "application/epub+zip")
     container?.let { entries["META-INF/container.xml"] = it }
     entries[PACKAGE_PATH] = opf
     entries.putAll(resources)
-    return zip(file, entries, storeMime)
+    return zipBytes(file, entries.mapValues { it.value.toByteArray() } + raw, storeMime)
 }
 
-internal fun zip(file: File, entries: Map<String, String>, storeMime: Boolean = true): File {
+internal fun zip(file: File, entries: Map<String, String>, storeMime: Boolean = true): File =
+    zipBytes(file, entries.mapValues { it.value.toByteArray() }, storeMime)
+
+private fun zipBytes(file: File, entries: Map<String, ByteArray>, storeMime: Boolean): File {
     ZipOutputStream(file.outputStream()).use { zip ->
-        for ((name, content) in entries) {
-            val bytes = content.toByteArray()
+        for ((name, bytes) in entries) {
             val entry = ZipEntry(name)
             if (name == "mimetype" && storeMime) {
                 entry.method = ZipEntry.STORED
