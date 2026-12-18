@@ -25,7 +25,7 @@ class EpubChaptersTest {
             val result = book.extractSelection(selected)
             assertEquals("First\n\nSame text\n\nThird\n\nSame text", result.text)
             assertEquals(result.text!!.length.toLong(), book.countSelection(selected).characters)
-            assertEquals(result.text, book.extractSelection(selected.reversed().toSet()).text)
+            assertEquals(result.text, book.extractSelection(linkedSetOf(ids[0], ids[2])).text)
             assertEquals(ChapterLength.Counted("Second\n\nExcluded\n\n".length.toLong()), book.countChapter(ids[1]).length)
             val supplement = book.uncoveredLinearText().single()
             assertEquals("Unlisted intro\n\n", book.extractSupplement(supplement).text)

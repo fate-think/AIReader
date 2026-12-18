@@ -116,6 +116,11 @@ internal object EpubXml {
             reader.parse(InputSource(StringReader(input)))
             root ?: throw EpubException(EpubError.INVALID_XML, path)
         } catch (failure: SAXException) {
+            // SAX implementations can wrap exceptions thrown by the handler.
+            val epubFailure = generateSequence(failure.cause) { it.cause }
+                .filterIsInstance<EpubException>()
+                .firstOrNull()
+            if (epubFailure != null) throw epubFailure
             throw EpubException(EpubError.INVALID_XML, path, failure)
         } catch (failure: javax.xml.parsers.ParserConfigurationException) {
             throw EpubException(EpubError.UNSAFE_XML, path, failure)
