@@ -7,6 +7,8 @@ import androidx.datastore.preferences.preferencesDataStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -39,7 +41,9 @@ data class ApiSettings(
 data class ReaderState(
     val modes: List<ReadingMode> = emptyList(),
     val selectedModeId: String? = null,
-    val article: String = "",
+    val document: ArticleDocument = ArticleDocument.plain(),
+    val reportPart: ArticlePartSource? = null,
+    val documentImport: DocumentImportState = DocumentImportState.Idle,
     val preprocessOptions: PreprocessOptions = PreprocessOptions(),
     val historyOptions: HistorySaveOptions = HistorySaveOptions(),
     val settings: ApiSettings = ApiSettings(),
@@ -67,14 +71,33 @@ data class ReaderState(
     val testingConnection: Boolean = false,
     val storageError: String? = null,
     val loaded: Boolean = false
-)
+) {
+    val article: String get() = document.current
+    val readingActive: Boolean get() = when (status) {
+        ReadingStatus.Loading, ReadingStatus.WaitingResponse, ReadingStatus.Thinking, ReadingStatus.WaitingForRetry,
+        ReadingStatus.Retrying, ReadingStatus.Streaming -> true
+        else -> false
+    }
+
+    internal fun changeDocument(expected: ArticleDocument, updated: ArticleDocument): ReaderState =
+        if (readingActive || document !== expected || document === updated) this else copy(document = updated)
+}
 
 data class FinalRequestPreview(
     val modeName: String,
     val prompt: String,
     val processedArticle: String,
     val userMessage: String
-)
+) {
+    fun followupOrigin(requestId: String, document: ArticleDocument) =
+        ReadingFollowupOrigin(requestId, document.workItemId, prompt, processedArticle)
+}
+
+internal fun ReaderState.buildReadingPreview(): FinalRequestPreview? {
+    val mode = modes.firstOrNull { it.id == selectedModeId } ?: return null
+    val processed = ArticlePreprocessor.process(article, preprocessOptions)
+    return FinalRequestPreview(mode.name, mode.prompt, processed, buildUserMessage(mode.prompt, processed))
+}
 
 data class ReadingFollowupOrigin(val sourceId: String, val workItemId: String,
     val prompt: String, val articleSent: String)
@@ -110,7 +133,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     val apiNotices = apiNoticeChannel.receiveAsFlow()
     private var selectedApiKey: String? = null
     private var readingJob: Job? = null
-    private var readingWorkItemId: String = java.util.UUID.randomUUID().toString()
+    private var documentImportJob: Job? = null
+    private val documentReader = SafDocumentReader(context.contentResolver)
+    private val documentImportNoticeChannel = Channel<Int>(Channel.CONFLATED)
+    internal val documentImportNotices = documentImportNoticeChannel.receiveAsFlow()
     private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
     private var testJob: Job? = null
@@ -246,12 +272,46 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
         onComplete(saved)
     }
-    fun setArticle(value: String) { _state.value = _state.value.copy(article = value) }
-    fun clearArticle() {
-        if (_state.value.article.isNotEmpty()) readingWorkItemId = java.util.UUID.randomUUID().toString()
-        setArticle("")
+    fun setArticle(editorKey: Any, value: String) {
+        val current = _state.value
+        _state.value = current.copy(document = current.document.edit(editorKey, value))
     }
-    fun articleWorkItemId(): String = readingWorkItemId
+
+    // All document commits run on Main. Reject stale sheets, confirmations, IME
+    // callbacks and background merges, even if they finish after another edit.
+    private fun changeDocument(expected: ArticleDocument, updated: ArticleDocument): Boolean {
+        val current = _state.value
+        if (readingJob?.isActive == true) return false
+        val next = current.changeDocument(expected, updated)
+        if (next === current) return false
+        _state.value = next
+        return true
+    }
+
+    fun confirmSplit(expected: ArticleDocument, result: ArticleSplitResult): Boolean =
+        DocumentCapacity.fitsDocument(expected.totalLength) && DocumentCapacity.oversizedPart(result) == null &&
+            changeDocument(expected, expected.withSplit(result))
+
+    fun selectPart(expected: ArticleDocument, position: Int) {
+        changeDocument(expected, expected.select(position))
+    }
+
+    suspend fun restoreArticle(expected: ArticleDocument): Boolean {
+        if (!expected.segmented || _state.value.document !== expected) return false
+        val restored = withContext(Dispatchers.Default) {
+            val runtime = Runtime.getRuntime()
+            expected.restore(runtime.maxMemory() - (runtime.totalMemory() - runtime.freeMemory()))
+        }
+        return changeDocument(expected, restored)
+    }
+
+    fun clearArticle(expected: ArticleDocument) {
+        if (expected.segmented) changeDocument(expected, ArticleDocument.plain())
+        else if (_state.value.document === expected) {
+            _state.value = _state.value.copy(document = ArticleDocument.plain())
+        }
+    }
+
     fun followupSource(): ReadingFollowupOrigin? = followupOrigin?.takeIf {
         _state.value.result.isNotBlank() && _state.value.markdownSource in
             setOf(MarkdownSource.AI, MarkdownSource.EDITED_AI)
@@ -298,13 +358,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun finalRequestPreview(): FinalRequestPreview? = finalRequestPreview(_state.value)
-
-    private fun finalRequestPreview(snapshot: ReaderState): FinalRequestPreview? {
-        val mode = snapshot.modes.firstOrNull { it.id == snapshot.selectedModeId } ?: return null
-        val processed = ArticlePreprocessor.process(snapshot.article, snapshot.preprocessOptions)
-        return FinalRequestPreview(mode.name, mode.prompt, processed, buildUserMessage(mode.prompt, processed))
-    }
+    fun finalRequestPreview(): FinalRequestPreview? = _state.value.buildReadingPreview()
 
     fun setMarkdown(text: String) {
         val current = _state.value
@@ -325,7 +379,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         if (!confirmedOverwrite && MarkdownWorkspace.requiresOverwriteConfirmation(
                 snapshot.result, snapshot.markdownSource)) return
         if (snapshot.article.isBlank()) { readingError("请先输入文章。"); return }
-        val request = finalRequestPreview(snapshot) ?: run { readingError("请选择有效的阅读模式。"); return }
+        val request = snapshot.buildReadingPreview() ?: run { readingError("请选择有效的阅读模式。"); return }
         val key = selectedApiKey?.takeIf { it.isNotBlank() }
             ?: run { readingError("请先为当前 API 配置填写 API Key。"); return }
         val config = try { snapshot.globalApiSettings.applyTo(configFrom(snapshot.settings)) }
@@ -337,14 +391,14 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val apiName = snapshot.apiProfiles.firstOrNull { it.id == snapshot.selectedApiProfileId }?.name.orEmpty()
         val historyCapture = HistoryCapture.start(snapshot.article, mode, config.modelId,
             apiName, snapshot.historyOptions, request.userMessage)
-        val origin = ReadingFollowupOrigin(historyCapture.requestId, readingWorkItemId,
-            request.prompt, request.processedArticle)
+        val origin = request.followupOrigin(historyCapture.requestId, snapshot.document)
         followupOrigin = null
         val generation = requestGeneration.next()
         accumulated = StringBuilder()
         accumulatedThinking = StringBuilder()
         cachedHtml = null
-        _state.value = snapshot.withMarkdownGenerationStarted()
+        cancelDocumentImport()
+        _state.value = _state.value.withMarkdownGenerationStarted()
         readingJob = viewModelScope.launch {
             var lastUpdate = 0L
             try {
@@ -450,9 +504,209 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         _state.value = _state.value.withClearedMarkdown()
     }
 
+    internal fun beginDocumentSelection(): Boolean {
+        val current = _state.value
+        if (current.documentImport.busy || current.readingActive || readingJob?.isActive == true) return false
+        _state.value = current.copy(documentImport = DocumentImportState.Selecting(current.document))
+        return true
+    }
+
+    internal fun failDocumentSelection() {
+        if (_state.value.documentImport is DocumentImportState.Selecting) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.READ))
+        }
+    }
+
+    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile = documentReader::read) {
+        val selection = _state.value.documentImport
+        if (selection === DocumentImportState.DiscardPickerResult) {
+            updateDocumentImport(DocumentImportState.Idle)
+            return
+        }
+        if (selection !is DocumentImportState.Selecting) return
+        if (uri == null) {
+            updateDocumentImport(DocumentImportState.Idle)
+            return
+        }
+        val target = DocumentImportTarget(selection.expected)
+        loadDocument(target) {
+            val file = read(uri)
+            try {
+                nextDocumentStep(target, decodeDocument(file, null))
+            } catch (failure: DocumentImportException) {
+                if (failure.issue != DocumentImportIssue.ENCODING) throw failure
+                DocumentImportState.ChoosingEncoding(target, file, null, failure.issue)
+            }
+        }
+    }
+
+    internal fun beginDocumentReread(expected: ArticleDocument, read: suspend (Uri) -> DocumentFile = documentReader::read) {
+        val source = expected.documentSource ?: return
+        if (_state.value.documentImport.busy || !canCommitDocumentImport(expected)) return
+        val target = DocumentImportTarget(expected, reread = true)
+        loadDocument(target) {
+            val file = read(Uri.parse(source.uri))
+            DocumentImportState.ChoosingEncoding(target, file, source.encoding)
+        }
+    }
+
+    internal fun applyDocumentEncoding(choice: DocumentImportState.ChoosingEncoding, selection: TextEncoding?,
+                                       previewEncoding: TextEncoding) {
+        if (_state.value.documentImport !== choice) return
+        val target = choice.target
+        if (!canCommitDocumentImport(target.expected)) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+            return
+        }
+        if (target.reread && target.expected.documentSource?.encoding == selection) {
+            updateDocumentImport(DocumentImportState.Idle)
+            return
+        }
+        loadDocument(target) {
+            try {
+                val decoded = decodeDocument(choice.file, selection)
+                if (decoded.source.encoding != previewEncoding) {
+                    DocumentImportState.ChoosingEncoding(target, choice.file, decoded.source.encoding,
+                        DocumentImportIssue.CHANGED)
+                } else if (target.reread && target.expected.documentSource?.encoding == decoded.source.encoding) {
+                    DocumentImportState.Idle
+                } else {
+                    nextDocumentStep(target, decoded)
+                }
+            } catch (failure: DocumentImportException) {
+                if (failure.issue != DocumentImportIssue.ENCODING) throw failure
+                DocumentImportState.ChoosingEncoding(target, choice.file, selection, failure.issue)
+            }
+        }
+    }
+
+    private suspend fun decodeDocument(file: DocumentFile, selection: TextEncoding?): PreparedDocument =
+        withContext(Dispatchers.Default) {
+            val decoded = DocumentDecoder.decode(file.bytes, selection) { ensureActive() }
+            PreparedDocument(file.source.copy(encoding = decoded.encoding, edited = false), decoded.text)
+        }
+
+    private fun nextDocumentStep(target: DocumentImportTarget, prepared: PreparedDocument): DocumentImportState =
+        if (prepared.text.length > DocumentCapacity.SUGGEST_SPLIT) {
+            DocumentImportState.LongDocument(target, prepared)
+        } else {
+            DocumentImportState.Confirming(target.expected,
+                ArticleDocument.plain(prepared.text, prepared.source), target.reread)
+        }
+
+    private fun loadDocument(target: DocumentImportTarget, prepare: suspend () -> DocumentImportState) {
+        val loading = DocumentImportState.Loading()
+        updateDocumentImport(loading)
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val next = prepare()
+                if (_state.value.documentImport !== loading) return@launch
+                if (!canCommitDocumentImport(target.expected)) {
+                    updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+                } else if (next is DocumentImportState.Confirming) {
+                    offerDocumentReplacement(target, next.replacement)
+                } else {
+                    updateDocumentImport(next)
+                }
+            } catch (cancelled: CancellationException) {
+                if (_state.value.documentImport === loading) updateDocumentImport(DocumentImportState.Idle)
+                throw cancelled
+            } catch (failure: Exception) {
+                if (_state.value.documentImport !== loading) return@launch
+                val issue = when {
+                    failure is DocumentImportException && !(target.reread &&
+                        failure.issue in setOf(DocumentImportIssue.ACCESS, DocumentImportIssue.READ)) -> failure.issue
+                    target.reread -> DocumentImportIssue.REREAD
+                    failure is SecurityException -> DocumentImportIssue.ACCESS
+                    else -> DocumentImportIssue.READ
+                }
+                updateDocumentImport(DocumentImportState.Failed(issue))
+            } finally {
+                if (documentImportJob === coroutineContext[Job]) documentImportJob = null
+            }
+        }
+        documentImportJob = job
+        job.start()
+    }
+
+    internal fun splitImportedDocument(pending: DocumentImportState.LongDocument) {
+        if (_state.value.documentImport === pending && !pending.splitting) {
+            updateDocumentImport(DocumentImportState.LongDocument(pending.target, pending.prepared, splitting = true))
+        }
+    }
+
+    internal fun importLongDocumentDirectly(pending: DocumentImportState.LongDocument) {
+        if (_state.value.documentImport !== pending || pending.splitting ||
+            !DocumentCapacity.fitsEditor(pending.prepared.text.length.toLong())) return
+        offerDocumentReplacement(pending.target, ArticleDocument.plain(pending.prepared.text, pending.prepared.source))
+    }
+
+    internal fun importSplitDocument(pending: DocumentImportState.LongDocument, split: ArticleSplitResult) {
+        if (_state.value.documentImport !== pending || !pending.splitting ||
+            split.totalLength != pending.prepared.text.length || DocumentCapacity.oversizedPart(split) != null) return
+        offerDocumentReplacement(pending.target, ArticleDocument.fromSplit(split, pending.prepared.source))
+    }
+
+    private fun offerDocumentReplacement(target: DocumentImportTarget, replacement: ArticleDocument) {
+        val expected = target.expected
+        val hasEditsToReplace = if (target.reread) expected.documentSource?.edited == true
+            else expected.current.isNotEmpty()
+        if (!canCommitDocumentImport(expected)) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+        } else if (expected.segmented || hasEditsToReplace) {
+            updateDocumentImport(DocumentImportState.Confirming(expected, replacement, target.reread))
+        } else {
+            commitDocumentImport(expected, replacement)
+        }
+    }
+
+    internal fun confirmDocumentImport(confirmation: DocumentImportState.Confirming) {
+        if (_state.value.documentImport === confirmation) {
+            commitDocumentImport(confirmation.expected, confirmation.replacement)
+        }
+    }
+
+    internal fun cancelDocumentImport() {
+        val next = when (_state.value.documentImport) {
+            DocumentImportState.Idle, DocumentImportState.DiscardPickerResult -> return
+            // OpenDocument returns no request token. Consume its reply before opening another picker.
+            is DocumentImportState.Selecting -> DocumentImportState.DiscardPickerResult
+            else -> DocumentImportState.Idle
+        }
+        updateDocumentImport(next)
+        documentImportJob?.cancel()
+        documentImportJob = null
+    }
+
+    private fun canCommitDocumentImport(expected: ArticleDocument): Boolean {
+        val current = _state.value
+        return current.document === expected && !current.readingActive && readingJob?.isActive != true
+    }
+
+    private fun commitDocumentImport(expected: ArticleDocument, replacement: ArticleDocument) {
+        if (!canCommitDocumentImport(expected)) {
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+            return
+        }
+        replaceReadingWorkspace(replacement)
+        documentImportNoticeChannel.trySend(replacement.parts.size)
+    }
+
+    private fun updateDocumentImport(importState: DocumentImportState) {
+        _state.value = _state.value.copy(documentImport = importState)
+    }
+
     /** Replaces only the unsaved reading workspace after clipboard text has been validated. */
-    fun importClipboardArticle(text: String) {
+    fun importClipboardArticle(text: String, confirmed: ArticleDocument? = null): Boolean {
+        val draft = _state.value.document
+        if ((draft.segmented || confirmed != null) && draft !== confirmed) return false
         require(text.isNotBlank())
+        cancelDocumentImport()
+        replaceReadingWorkspace(ArticleDocument.plain(text))
+        return true
+    }
+
+    private fun replaceReadingWorkspace(document: ArticleDocument) {
         requestGeneration.invalidate()
         readingCall?.cancel()
         readingJob?.cancel()
@@ -464,8 +718,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         pendingExport = null
         pendingHtmlExport = null
         followupOrigin = null
-        readingWorkItemId = java.util.UUID.randomUUID().toString()
-        _state.value = _state.value.withClearedMarkdown().copy(article = text)
+        val current = _state.value
+        val picker = if (current.documentImport === DocumentImportState.DiscardPickerResult) {
+            DocumentImportState.DiscardPickerResult
+        } else {
+            DocumentImportState.Idle
+        }
+        _state.value = current.withClearedMarkdown().copy(document = document, documentImport = picker)
     }
 
     fun prepareMarkdownExport(): Boolean {

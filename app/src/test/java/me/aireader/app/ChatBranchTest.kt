@@ -39,6 +39,27 @@ class ChatBranchTest {
         assertEquals(listOf(ApiChatMessage("user", "first")), messages)
     }
 
+    @Test fun switchingPartsSeparatesArticleChatFromEarlierReportAndNormalChat() {
+        val document = ArticleDocument.plain("甲甲甲。\n乙乙乙。\n")
+        val first = document.withSplit(ArticleSplitter.split(document.current, SplitMode.COUNT, 2))
+        val second = first.select(1)
+        val mode = ReadingMode("reading", "阅读", "PROMPT", false)
+        val state = ReaderState(document = first, selectedModeId = mode.id, modes = listOf(mode))
+        val origin = requireNotNull(state.buildReadingPreview()).followupOrigin("report-id", first)
+        val article = ChatConversation(session.copy(kind = ChatKind.ARTICLE_CONTEXT, workItemId = second.workItemId,
+            articleSnapshot = second.current))
+        val followup = ChatConversation(session.copy(kind = ChatKind.READING_FOLLOWUP, workItemId = origin.workItemId,
+            sourceId = origin.sourceId, articleSnapshot = origin.articleSent, promptSnapshot = origin.prompt,
+            markdownSnapshot = "第一份的报告"))
+        val articleContext = ChatBranch.request(article, emptyList(), "问").first().content
+        assertTrue(articleContext.contains("乙乙乙。"))
+        assertFalse(articleContext.contains("甲甲甲。"))
+        val reportContext = ChatBranch.request(followup, emptyList(), "问").first().content
+        assertTrue(reportContext.contains("甲甲甲。"))
+        assertFalse(reportContext.contains("乙乙乙。"))
+        assertEquals(listOf(ApiChatMessage("user", "问")), ChatBranch.request(ChatConversation(session), emptyList(), "问"))
+    }
+
     @Test fun fixedReadingContextAppearsOnlyOnce() {
         val reading = ChatConversation(session.copy(kind = ChatKind.READING_FOLLOWUP,
             articleSnapshot = "ARTICLE", promptSnapshot = "PROMPT", markdownSnapshot = "REPORT"))

@@ -19,6 +19,7 @@ object MarkdownWorkspace {
 }
 
 fun ReaderState.withEditedMarkdown(text: String): ReaderState = copy(
+    reportPart = reportPart.takeIf { text.isNotEmpty() },
     result = text,
     markdownSource = MarkdownWorkspace.sourceAfterEdit(markdownSource, text),
     markdownViewMode = MarkdownViewMode.EDIT,
@@ -30,6 +31,7 @@ fun ReaderState.withEditedMarkdown(text: String): ReaderState = copy(
 )
 
 fun ReaderState.withMarkdownGenerationStarted(): ReaderState = copy(
+    reportPart = document.source,
     result = "",
     completedReport = false,
     thinking = "",
@@ -49,7 +51,7 @@ fun ReaderState.withGeneratedMarkdown(text: String, nextStatus: ReadingStatus): 
         else -> false
     }
     val emptyTerminalResult = text.isEmpty() && terminalStatus
-    return copy(result = text,
+    return copy(result = text, reportPart = reportPart.takeUnless { emptyTerminalResult },
         completedReport = nextStatus == ReadingStatus.Completed,
         markdownSource = if (emptyTerminalResult) MarkdownSource.NONE else MarkdownSource.AI,
         markdownViewMode = if (emptyTerminalResult) MarkdownViewMode.EDIT else MarkdownViewMode.PREVIEW,
@@ -57,6 +59,7 @@ fun ReaderState.withGeneratedMarkdown(text: String, nextStatus: ReadingStatus): 
 }
 
 fun ReaderState.withClearedMarkdown(): ReaderState = copy(
+    reportPart = null,
     result = "",
     completedReport = false,
     thinking = "",
