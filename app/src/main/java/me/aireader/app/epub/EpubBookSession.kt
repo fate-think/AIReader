@@ -401,7 +401,9 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 }
                 if (exact != null) {
                     end = BookPosition(index, exact.key)
-                    endOrder = if (exact.value.first < entry.order) exact.value.first else exact.value.last
+                    // A later alias must not move an existing external boundary past a broken node.
+                    val orders = exact.value
+                    endOrder = if (orders.first in entry.order until entry.subtreeEnd) orders.last else orders.first
                     break
                 }
             }

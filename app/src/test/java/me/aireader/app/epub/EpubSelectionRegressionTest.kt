@@ -264,6 +264,12 @@ class EpubSelectionRegressionTest {
                     val group = directory.chapters[1]
                     val broken = group.children[1]
                     val aliases = group.children.filter { it != broken }
+                    val firstChapter = session.countChapter(directory.chapters.first().id)
+                    assertEquals("First boundary for $target with terminal=$terminal",
+                        EpubBoundary(EpubBoundaryKind.EXACT, BookPosition(0, 7), aliases.first().id),
+                        firstChapter.endBoundary)
+                    assertEquals(ChapterStatus.AVAILABLE, firstChapter.status)
+                    assertEquals(listOf(ChapterRange(BookPosition(0, 0), BookPosition(0, 7))), firstChapter.ranges)
                     val units = aliases.flatMap { session.chapterUnits(it.id) }
                     assertEquals(3, units.map { it.id }.toSet().size)
                     assertTrue(units.all { it.sharesStart && it.ranges.isEmpty() })
