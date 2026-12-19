@@ -505,6 +505,225 @@ class EpubSelectionRegressionTest {
         }
     }
 
+    @Test fun reversedEndCannotClearAProblemBetweenAliases() = runBlocking {
+        val c = link("../Setup/a.xhtml#c", "C")
+        val a = link("../Setup/a.xhtml#a", "A")
+        val body = "<p id='a'>A</p><p>Unknown</p><p id='c'>C</p><p id='d'>D</p>"
+        for ((target, kind) in listOf("https://example.invalid/unknown" to EpubBoundaryKind.UNKNOWN,
+            "../Setup/absent.xhtml" to EpubBoundaryKind.MISSING_RESOURCE,
+            "../Setup/a.xhtml#missing" to EpubBoundaryKind.MISSING_ANCHOR)) {
+            for (repeatC in listOf(false, true)) {
+                val nodes = c + a + link(target, "Broken") + link("../Setup/a.xhtml#a", "Alias A") +
+                    if (repeatC) link("../Setup/a.xhtml#c", "Alias C") else ""
+                for (nested in listOf(false, true)) {
+                    val toc = (if (nested) group("Group", nodes) else nodes) + link("../Setup/a.xhtml#d", "D")
+                    EpubParser().openFile(book(toc, mapOf("a.xhtml" to body))).use { session ->
+                        val directory = session.validateDirectory()
+                        assertEquals(EpubDirectory.NAV, directory.source)
+                        val entries = if (nested) directory.chapters.first().children else directory.chapters
+                        assertRejectedStarts(session, listOf(entries[1], entries[3]), entries[2], kind, BookPosition(0, 0))
+                        val scan = session.scanSupplements()
+                        assertFalse(scan.complete)
+                        assertTrue(scan.entries.isEmpty())
+                        val d = session.extractChapters(setOf(directory.chapters.last().id))
+                        assertEquals("D", d.completeText)
+                        assertEquals(listOf(EpubResourceSlice(0, 15, 16)), d.selection.slices)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun earliestProblemDeterminesWhetherAReversedRangeHasASafePrefix() = runBlocking {
+        val a = link("../Setup/a.xhtml", "A")
+        val placed = link("../Setup/b.xhtml#missing", "Bad anchor")
+        val unplaced = link("https://example.invalid/unknown", "Unplaced")
+        for (placedFirst in listOf(false, true)) {
+            val problems = if (placedFirst) placed + unplaced else unplaced + placed
+            val toc = link("../Setup/c.xhtml#c", "C") + a + problems + a + link("../Setup/c.xhtml#d", "D")
+            val file = book(toc, linkedMapOf("a.xhtml" to "<p>A</p>", "b.xhtml" to "<p>Unknown</p>",
+                "c.xhtml" to "<p id='c'>C</p><p id='d'>D</p>"))
+            EpubParser().openFile(file).use { session ->
+                val directory = session.validateDirectory()
+                assertEquals(EpubDirectory.NAV, directory.source)
+                val entries = directory.chapters
+                val aliases = listOf(entries[1], entries[4])
+                if (placedFirst) {
+                    val request = session.selectChapters(aliases.map { it.id }.toSet())
+                    val result = session.extractSelection(request)
+                    assertEquals("A", result.text)
+                    assertNull(result.completeText)
+                    assertEquals(EpubCompleteness.PARTIAL, result.selection.completeness)
+                    assertEquals(listOf(EpubResourceSlice(0, 0, 1)), result.selection.slices)
+                    assertEquals(result.selection, session.countSelection(request))
+                    for (node in aliases) {
+                        assertTrue(result.selection.warnings.any { it.chapterId == node.id &&
+                            it.code == EpubWarningCode.MISSING_ANCHOR && it.relatedChapterId == entries[2].id })
+                    }
+                } else {
+                    assertRejectedStarts(session, aliases, entries[2], EpubBoundaryKind.UNKNOWN, BookPosition(0, 0))
+                }
+                assertTrue(session.scanSupplements().entries.isEmpty())
+                assertEquals("D", session.extractChapters(setOf(entries.last().id)).completeText)
+            }
+        }
+    }
+
+    @Test fun reversedChapterCannotReappearAsASupplement() = runBlocking {
+        val toc = link("../Setup/a.xhtml#missing", "Broken") + link("../Setup/a.xhtml#c", "C") +
+            link("../Setup/a.xhtml#a", "A")
+        val body = "<p id='a'>A</p><p>Unknown</p><p id='c'>C</p>"
+        EpubParser().openFile(book(toc, mapOf("a.xhtml" to body))).use { session ->
+            val directory = session.validateDirectory()
+            assertEquals(EpubDirectory.NAV, directory.source)
+            val (broken, c, a) = directory.chapters
+            assertRejectedStarts(session, listOf(a), broken, EpubBoundaryKind.MISSING_ANCHOR, BookPosition(0, 0))
+            assertNull(session.extractChapters(setOf(a.id)).completeText)
+            val scan = session.scanSupplements()
+            assertFalse(scan.complete)
+            assertEquals(setOf(0), scan.uncertainSpineIndices)
+            assertTrue(scan.entries.isEmpty())
+            assertTrue(session.uncoveredLinearText().isEmpty())
+            val result = session.extractChapters(setOf(c.id))
+            assertEquals("C", result.completeText)
+            assertEquals(listOf(EpubResourceSlice(0, 12, 13)), result.selection.slices)
+        }
+    }
+
+    @Test fun reversedAliasesProtectTheGapAcrossFilesButKeepThePreface() = runBlocking {
+        val alias = link("../Setup/a.xhtml#a", "A")
+        val toc = group("Group", link("../Setup/a.xhtml#dup", "Broken") + link("../Setup/c.xhtml#c", "C") +
+            alias + alias + alias) + link("../Setup/d.xhtml", "D")
+        val file = book(toc, linkedMapOf("pre.xhtml" to "<p>Preface</p>",
+            "a.xhtml" to "<p id='a'>A</p><p id='dup'>Unknown</p><p id='dup'>More</p>",
+            "b.xhtml" to "<p>Continuation</p>", "c.xhtml" to "<p>Tail</p><p id='c'>C</p>",
+            "d.xhtml" to "<p>D</p>"))
+        EpubParser().openFile(file).use { session ->
+            val directory = session.validateDirectory()
+            assertEquals(EpubDirectory.NAV, directory.source)
+            val entries = directory.chapters.first().children
+            assertRejectedStarts(session, entries.drop(2), entries.first(), EpubBoundaryKind.DUPLICATE_ANCHOR,
+                BookPosition(1, 0))
+            val scan = session.scanSupplements()
+            assertFalse(scan.complete)
+            assertEquals(setOf(1, 2, 3), scan.uncertainSpineIndices)
+            val preface = scan.entries.single()
+            assertEquals(EpubResourceSlice(0, 0, 7), preface.slice)
+            assertEquals(ChapterStatus.AVAILABLE, preface.unit.status)
+            val request = EpubUnitSelection(scan.version, setOf(preface.unit.id))
+            val extracted = session.extractSupplement(preface)
+            assertEquals("Preface", extracted.completeText)
+            assertEquals(extracted, session.extractSelection(request))
+            assertEquals(extracted.selection, session.countSelection(request))
+            val c = session.chapterUnits(entries[1].id).single()
+            val mixed = request.copy(unitIds = setOf(c.id, preface.unit.id))
+            val result = session.extractSelection(mixed)
+            assertEquals("Preface\n\nC", result.completeText)
+            assertEquals(listOf(preface.slice, EpubResourceSlice(3, 6, 7)), result.selection.slices)
+            assertEquals(EpubCapacity.FITS_EDITOR, result.selection.capacity)
+            assertEquals(result.selection, session.countSelection(mixed))
+            assertEquals("D", session.extractChapters(setOf(directory.chapters.last().id)).completeText)
+        }
+    }
+
+    @Test fun aPartialChapterProtectsOnlyTheSuffixAfterItsSafePrefix() = runBlocking {
+        val start = link("../Setup/a.xhtml#start", "Start")
+        val toc = start + link("../Setup/b.xhtml#missing", "Broken") + link("../Setup/c.xhtml#c", "C") + start
+        val file = book(toc, linkedMapOf("a.xhtml" to "<p>Intro</p><p id='start'>Start</p>",
+            "b.xhtml" to "<p>Unknown</p>", "c.xhtml" to "<p>Tail</p><p id='c'>C</p>"))
+        EpubParser().openFile(file).use { session ->
+            val directory = session.validateDirectory()
+            assertEquals(EpubDirectory.NAV, directory.source)
+            val (first, broken, c, alias) = directory.chapters
+            for (node in listOf(first, alias)) {
+                val chapter = session.countChapter(node.id)
+                assertEquals(ChapterStatus.PARTIAL, chapter.status)
+                assertEquals(listOf(ChapterRange(BookPosition(0, 7), BookPosition(1, 0))), chapter.ranges)
+                assertTrue(chapter.warnings.any { it.relatedChapterId == broken.id })
+            }
+            val request = session.selectChapters(setOf(first.id, alias.id))
+            val result = session.extractSelection(request)
+            assertEquals("Start", result.text)
+            assertNull(result.completeText)
+            assertEquals(EpubCompleteness.PARTIAL, result.selection.completeness)
+            assertEquals(EpubCapacity.UNKNOWN, result.selection.capacity)
+            assertEquals(listOf(EpubResourceSlice(0, 7, 12)), result.selection.slices)
+            assertEquals(result.selection, session.countSelection(request))
+            val scan = session.scanSupplements()
+            assertFalse(scan.complete)
+            assertEquals(setOf(1, 2), scan.uncertainSpineIndices)
+            val intro = scan.entries.single()
+            assertEquals(EpubResourceSlice(0, 0, 7), intro.slice)
+            val supplement = session.extractSupplement(intro)
+            assertEquals("Intro\n\n", supplement.completeText)
+            assertEquals(supplement.selection, session.countSelection(EpubUnitSelection(scan.version, setOf(intro.unit.id))))
+            assertEquals("C", session.extractChapters(setOf(c.id)).completeText)
+        }
+    }
+
+    @Test fun trustedChildBoundaryStillProtectsAliasesWhenTheParentEndIsReversed() = runBlocking {
+        val child = link("../Setup/a.xhtml#a", "Child")
+        val toc = link("../Setup/a.xhtml#c", "C") +
+            link("../Setup/a.xhtml#a", "Parent", child + link("../Setup/a.xhtml#b", "B")) +
+            link("https://example.invalid/unknown", "Broken") + link("../Setup/a.xhtml#a", "Alias") +
+            link("../Setup/a.xhtml#d", "D")
+        val body = "<p id='a'>A</p><p id='b'>B</p><p>Unknown</p><p id='c'>C</p><p id='d'>D</p>"
+        EpubParser().openFile(book(toc, mapOf("a.xhtml" to body))).use { session ->
+            val directory = session.validateDirectory()
+            assertEquals(EpubDirectory.NAV, directory.source)
+            val (_, parent, broken, alias, d) = directory.chapters
+            val own = session.chapterUnits(parent.id, false).single()
+            assertEquals(ChapterStatus.UNRELIABLE_BOUNDARY, own.status)
+            assertTrue(own.ranges.isEmpty())
+            assertTrue(own.warnings.any { it.relatedChapterId == broken.id })
+            val ownRequest = EpubUnitSelection(directory.version, setOf(own.id))
+            assertNull(session.extractSelection(ownRequest).completeText)
+            val first = session.chapterUnits(parent.children.first().id).single()
+            val last = session.chapterUnits(alias.id).single()
+            assertEquals(listOf(ChapterRange(BookPosition(0, 0), BookPosition(0, 3))), first.ranges)
+            assertEquals(first.ranges, last.ranges)
+            val request = EpubUnitSelection(directory.version, setOf(first.id, last.id))
+            val result = session.extractSelection(request)
+            assertEquals("A\n\n", result.completeText)
+            assertEquals(listOf(EpubResourceSlice(0, 0, 3)), result.selection.slices)
+            assertEquals(result.selection, session.countSelection(request))
+            assertEquals("D", session.extractChapters(setOf(d.id)).completeText)
+            assertTrue(session.scanSupplements().entries.isEmpty())
+        }
+    }
+
+    private suspend fun assertRejectedStarts(session: EpubBookSession, nodes: List<EpubChapterNode>,
+                                             broken: EpubChapterNode, kind: EpubBoundaryKind, start: BookPosition) {
+        val units = nodes.map { node ->
+            val chapter = session.countChapter(node.id)
+            assertEquals(start, chapter.startBoundary?.position)
+            assertEquals(EpubBoundary(kind, chapterId = broken.id), chapter.endBoundary)
+            assertEquals(ChapterStatus.UNRELIABLE_BOUNDARY, chapter.status)
+            assertEquals(EpubCapacity.UNKNOWN, chapter.capacity)
+            assertTrue(chapter.ranges.isEmpty())
+            assertTrue(chapter.warnings.any { it.chapterId == node.id && it.relatedChapterId == broken.id })
+            session.chapterUnits(node.id).single()
+        }
+        val ids = units.map { it.id }.toSet()
+        assertEquals(nodes.size, ids.size)
+        assertTrue(units.all { it.status == ChapterStatus.UNRELIABLE_BOUNDARY && it.ranges.isEmpty() })
+        if (nodes.size > 1) assertTrue(units.all { it.sharesStart })
+        val selections = ids.map { setOf(it) }.toMutableSet()
+        selections.add(ids)
+        for (selected in selections) {
+            val request = EpubUnitSelection(session.directorySnapshot.version, selected)
+            val result = session.extractSelection(request)
+            assertEquals(result.selection, session.countSelection(request))
+            assertEquals(EpubCompleteness.UNRELIABLE_BOUNDARY, result.selection.completeness)
+            assertEquals(EpubCapacity.UNKNOWN, result.selection.capacity)
+            assertEquals(0L, result.selection.utf16Length)
+            assertTrue(result.selection.slices.isEmpty())
+            assertTrue(result.selection.warnings.any { it.relatedChapterId == broken.id })
+            assertNull(result.text)
+            assertNull(result.completeText)
+        }
+    }
+
     private fun book(toc: String, resources: Map<String, String>): java.io.File {
         val items = resources.keys.mapIndexed { i, path -> item("body$i", path) }.joinToString("")
         val spine = resources.keys.indices.joinToString("") { ref("body$it") }

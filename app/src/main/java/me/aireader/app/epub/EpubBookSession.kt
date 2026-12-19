@@ -59,7 +59,8 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
     private data class ResourceLocations(val entries: Map<String, Location>, val positions: TreeMap<Int, AnchorOrders>,
                                          val bad: TreeMap<Int, Location>, val length: Int, val title: String?,
                                          val failure: EpubResourceFailure?)
-    private data class RangeEnd(val boundary: EpubBoundary, val safeEnd: BookPosition?, val warning: EpubWarning? = null)
+    private data class RangeEnd(val boundary: EpubBoundary, val safeEnd: BookPosition?,
+                                val warning: EpubWarning? = null, val uncertain: ChapterRange? = null)
     private data class Resolution(val chapter: EpubResolvedChapter, val own: List<ChapterRange>,
                                   val uncertain: List<ChapterRange>, val ownStatus: ChapterStatus)
     private data class MeasuredText(val count: Long, val wholeLinear: Int, val failed: List<EpubResourceFailure>,
@@ -352,22 +353,31 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 culprit?.node?.target?.resourcePath, chapterId, location.boundary.chapterId?.takeUnless { it == chapterId })
         }
 
-        private fun uncertainEnd(entry: Entry, start: BookPosition, index: Int?, location: Location): RangeEnd {
+        private fun uncertainEnd(entry: Entry, start: BookPosition, index: Int?, location: Location,
+                                 until: BookPosition): RangeEnd {
             val cut = index?.takeIf { it > start.spineIndex }?.let { BookPosition(it, 0) }
-            return RangeEnd(location.boundary, cut, warning(location, entry.node.id))
+            val from = cut ?: start
+            val gap = if (from < until) ChapterRange(from, until, spine[start.spineIndex].linear) else null
+            return RangeEnd(location.boundary, cut, warning(location, entry.node.id), gap)
         }
 
         private suspend fun endOf(entry: Entry, start: BookPosition): RangeEnd {
             val linear = spine[start.spineIndex].linear
-            val localEnd = BookPosition(start.spineIndex, locationsAt(start.spineIndex).length)
+            val origin = locationsAt(start.spineIndex)
+            val localEnd = BookPosition(start.spineIndex, origin.length)
             if (directory.initial.source == EpubDirectory.SPINE) {
                 return RangeEnd(EpubBoundary(EpubBoundaryKind.INFERRED, localEnd), localEnd)
             }
 
-            val firstAtStart = locationsAt(start.spineIndex).positions[start.textOffset]?.first ?: entry.order
-            // A later alias must consider bad nodes between it and the first claimant of the same text.
-            val betweenAliases = directory.unplaced.higherEntry(firstAtStart)?.takeIf { it.key < entry.order }
-            val unplaced = betweenAliases ?: directory.unplaced.ceilingEntry(entry.subtreeEnd)
+            val firstAtStart = origin.positions[start.textOffset]?.first ?: entry.order
+            // Include problems between aliases, but leave this node's descendants to resolve().
+            fun externalProblem(orders: TreeMap<Int, *>, from: Int): Int? =
+                orders.ceilingKey(from)?.takeIf { it < entry.order } ?: orders.ceilingKey(entry.subtreeEnd)
+
+            var end = if (linear) BookPosition(spine.size, 0) else localEnd
+            var endOrder: Int? = null
+            var badOrder: Int? = null
+            var badIndex = start.spineIndex
             val firstIndex = directory.boundarySpines.binarySearch(start.spineIndex)
             for (i in firstIndex until directory.boundarySpines.size) {
                 budget.check()
@@ -381,36 +391,40 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                     budget.check()
                     orders.first < entry.order || orders.last >= entry.subtreeEnd
                 }
-                val exactOrder = exact?.value?.let { if (it.first !in entry.order until entry.subtreeEnd) it.first else it.last }
-                val earlierOrder = exactOrder != null && exactOrder < firstAtStart
-                val badBefore = if (index != start.spineIndex || earlierOrder) 0
-                    else firstAtStart + 1
-                val badAnchor = table.bad.ceilingEntry(badBefore)?.takeIf { it.key < entry.order }
-                    ?: table.bad.ceilingEntry(entry.subtreeEnd)
-                val candidates = spine[index].path?.let(directory.ambiguousByPath::get)
-                val ambiguous = candidates?.ceilingEntry(badBefore)?.takeIf { it.key < entry.order }
-                    ?: candidates?.ceilingEntry(entry.subtreeEnd)
-                val bad = listOfNotNull(badAnchor?.key, ambiguous?.key).minOrNull()
-                if (unplaced != null && (exactOrder == null || unplaced.key < exactOrder) &&
-                    (bad == null || unplaced.key < bad)) {
-                    // Before crossing into another file, the next placed directory node can still
-                    // establish an earlier end. An unplaced target cannot establish a safe prefix.
-                    if (exact != null || index != start.spineIndex || linear && i == directory.boundarySpines.lastIndex) {
-                        return uncertainEnd(entry, start, null, invalid(unplaced.value, unplaced.value.node.initialStatus))
-                    }
-                }
-                if (bad != null && (exactOrder == null || bad < exactOrder || earlierOrder)) {
-                    val culprit = directory.ordered[bad]
-                    return uncertainEnd(entry, start, index, badAnchor?.takeIf { it.key == bad }?.value ?: locate(culprit))
+                // Keep the first affected Spine position. Continue only to bound the unknown suffix.
+                if (badOrder == null) {
+                    val from = if (index == start.spineIndex) firstAtStart + 1 else 0
+                    val candidates = spine[index].path?.let(directory.ambiguousByPath::get)
+                    badOrder = listOfNotNull(externalProblem(table.bad, from),
+                        candidates?.let { externalProblem(it, from) }).minOrNull()
+                    if (badOrder != null) badIndex = index
                 }
                 if (exact != null) {
-                    val position = BookPosition(index, exact.key)
-                    return RangeEnd(EpubBoundary(EpubBoundaryKind.EXACT, position,
-                        directory.ordered[checkNotNull(exactOrder)].node.id), position)
+                    end = BookPosition(index, exact.key)
+                    endOrder = if (exact.value.first < entry.order) exact.value.first else exact.value.last
+                    break
                 }
             }
-            if (unplaced != null) return uncertainEnd(entry, start, null, invalid(unplaced.value, unplaced.value.node.initialStatus))
-            val end = if (linear) BookPosition(spine.size, 0) else localEnd
+
+            // A physically later anchor that precedes the first claimant in the directory bounds
+            // the gap, but cannot prove a problem lies beyond it, even across resource boundaries.
+            val reversed = endOrder != null && endOrder < firstAtStart
+            if (reversed) {
+                externalProblem(origin.bad, 0)?.let {
+                    badOrder = it
+                    badIndex = start.spineIndex
+                }
+            }
+            val unplaced = externalProblem(directory.unplaced, if (reversed) 0 else firstAtStart + 1)
+            val trustedOrder = endOrder?.takeUnless { reversed || badOrder != null && badIndex < end.spineIndex }
+            val problem = listOfNotNull(badOrder, unplaced).minOrNull()
+            if (problem != null && (trustedOrder == null || problem < trustedOrder)) {
+                val position = badIndex.takeIf { problem == badOrder }
+                return uncertainEnd(entry, start, position, locate(directory.ordered[problem]), end)
+            }
+            if (endOrder != null) {
+                return RangeEnd(EpubBoundary(EpubBoundaryKind.EXACT, end, directory.ordered[endOrder].node.id), end)
+            }
             return RangeEnd(EpubBoundary(if (linear) EpubBoundaryKind.BOOK_END else EpubBoundaryKind.INFERRED, end), end)
         }
 
@@ -463,6 +477,8 @@ class EpubBookSession internal constructor(private val archive: EpubArchive, pri
                 val limit = endOf(entry, start)
                 end = limit
                 limit.warning?.let(notes::add)
+                // Preserve the rejected interval for both ancestor subtraction and supplement scans.
+                limit.uncertain?.let(uncertain::add)
                 if (limit.boundary.kind == EpubBoundaryKind.BOOK_END) {
                     notes.add(EpubWarning(EpubWarningCode.INFERRED_END, ownPath, id))
                 }
