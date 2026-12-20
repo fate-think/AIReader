@@ -3,6 +3,7 @@ package me.aireader.app
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -164,6 +165,7 @@ class EpubSchedulingLifecycleTest {
             }, Dispatchers.Unconfined, Dispatchers.Unconfined, waitForDebounce = debounce::hold)
             try {
                 controller.open(phase51Source)
+                controller.awaitReady()
                 val old = prime(controller, debounce)
                 controller.toggleRow(chapter("first"))
                 val obsolete = debounce.next()
@@ -287,17 +289,20 @@ class EpubSchedulingLifecycleTest {
     }
 
     @Test fun ioOpenResultIsClosedIfOwnerIsCancelledBeforeResumingFromDispatcher() = scenario {
-        val executor = Executors.newSingleThreadExecutor { Thread(it, "epub-open-io") }
+        val ioThread = AtomicReference<Thread>()
+        val executor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "epub-open-io").also(ioThread::set)
+        }
         executor.asCoroutineDispatcher().use { io ->
             val created = CompletableDeferred<Unit>()
             val allowReturn = CompletableDeferred<Unit>()
             val returnedOnIo = CountDownLatch(1)
             val book = TestBook()
-            val openThread = CompletableDeferred<String>()
-            val closeThread = CompletableDeferred<String>()
-            book.onClose = { closeThread.complete(Thread.currentThread().name) }
+            val openThread = CompletableDeferred<Thread>()
+            val closeThread = CompletableDeferred<Thread>()
+            book.onClose = { closeThread.complete(Thread.currentThread()) }
             val controller = PendingEpubImport(this, {
-                openThread.complete(Thread.currentThread().name)
+                openThread.complete(Thread.currentThread())
                 created.complete(Unit)
                 allowReturn.await()
                 book
@@ -312,8 +317,8 @@ class EpubSchedulingLifecycleTest {
                 assertTrue(returnedOnIo.await(2, TimeUnit.SECONDS))
                 assertTrue(controller.state.value is PendingEpubState.Loading)
                 controller.cancel()
-                assertEquals("epub-open-io", openThread.await())
-                assertEquals("epub-open-io", closeThread.await())
+                assertSame(ioThread.get(), openThread.await())
+                assertSame(ioThread.get(), closeThread.await())
                 assertEquals(PendingEpubState.Idle, controller.state.value)
                 assertEquals(1, book.closes.get())
             } finally {

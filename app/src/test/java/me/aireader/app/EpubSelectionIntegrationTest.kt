@@ -2,6 +2,7 @@ package me.aireader.app
 
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
@@ -176,17 +177,21 @@ class EpubSelectionIntegrationTest {
         val invalid = fixture(temp.newFile(), "<not-an-epub-package/>", emptyMap())
         val valid = book(link("../Setup/chapter.xhtml", "Chapter"), mapOf("chapter.xhtml" to "<p>Content</p>"))
         val parser = EpubParser()
-        val closed = CompletableDeferred<String>()
-        Executors.newSingleThreadExecutor { Thread(it, "epub-fixture-io") }.asCoroutineDispatcher().use { io ->
-            val owner = Thread.currentThread().name
+        val closed = CompletableDeferred<Thread>()
+        val ioThread = AtomicReference<Thread>()
+        val executor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "epub-fixture-io").also(ioThread::set)
+        }
+        executor.asCoroutineDispatcher().use { io ->
+            val owner = Thread.currentThread()
             val controller = PendingEpubImport(this, { source ->
-                assertEquals("epub-fixture-io", Thread.currentThread().name)
+                assertSame(ioThread.get(), Thread.currentThread())
                 val original = if (source == phase51Source) invalid else valid
                 val actual = SelectionBook(parser.openStream(cache, original.name) { original.inputStream() })
                 object : EpubSelectionBook by actual {
                     override fun close() {
                         actual.close()
-                        closed.complete(Thread.currentThread().name)
+                        closed.complete(Thread.currentThread())
                     }
                 }
             }, io = io, debounceMillis = 0)
@@ -201,8 +206,8 @@ class EpubSelectionIntegrationTest {
                 assertEquals(1, cache.listFiles()!!.size)
                 controller.cancel()
                 val closingThread = closed.await()
-                assertEquals("epub-fixture-io", closingThread)
-                assertNotEquals(owner, closingThread)
+                assertSame(ioThread.get(), closingThread)
+                assertNotSame(owner, closingThread)
                 assertTrue(cache.listFiles()!!.isEmpty())
                 assertTrue(valid.isFile)
             } finally { controller.cancel() }
