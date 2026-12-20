@@ -1,7 +1,11 @@
 package me.aireader.app
 
 import java.io.File
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.flow.first
 import me.aireader.app.epub.*
 import org.junit.Assert.*
 import org.junit.Rule
@@ -45,6 +49,11 @@ class EpubSelectionIntegrationTest {
             val initial = controller.awaitReady { it.own[root.id]?.id != null && chapter(root.id) in it.statistics }
             assertEquals(ChapterLength.Counted(14), initial.statistics[chapter(root.id)]?.length)
             assertEquals(ChapterLength.Counted(7), initial.own[root.id]?.statistic?.length)
+            val ownId = checkNotNull(initial.own[root.id]?.id)
+            controller.toggleRow(EpubRowKey.Own(root.id))
+            val onlyOwn = controller.awaitConfirmed()
+            assertEquals(setOf(ownId), onlyOwn.selected.unitIds)
+            assertEquals(7L, onlyOwn.characters())
             controller.toggleRow(chapter(root.id))
             val all = controller.awaitConfirmed()
             assertEquals(14L, all.characters())
@@ -53,6 +62,10 @@ class EpubSelectionIntegrationTest {
             assertTrue(checkNotNull(initial.own[root.id]?.id) in withoutB.selected.unitIds)
             assertEquals(11L, withoutB.characters())
             assertEquals(EpubCheck.PARTIAL, withoutB.projection().check(withoutB.index.entries.first()))
+            controller.toggleRow(EpubRowKey.Own(root.id))
+            val children = controller.awaitConfirmed()
+            assertEquals(withoutB.selected.unitIds - ownId, children.selected.unitIds)
+            assertEquals(4L, children.characters())
         } finally { controller.cancel() }
     }
 
@@ -98,6 +111,102 @@ class EpubSelectionIntegrationTest {
             assertEquals(EpubCapacity.EXCEEDS_TOTAL, (oversized.total as EpubTotal.Measured).value.capacity)
             assertFalse(oversized.canConfirm)
         } finally { controller.cancel() }
+    }
+
+    @Test fun realGroupedChaptersKeepOnlyDThroughOverlappingPendingSelections() = scenario {
+        val toc = group("Parent", link("../Setup/chapter.xhtml#c", "C") + link("../Setup/chapter.xhtml#d", "D"))
+        val file = book(toc, mapOf("chapter.xhtml" to "<p id='c'>Content C</p><p id='d'>Content D</p>"))
+        lateinit var pause: PausedUnits
+        lateinit var actual: SelectionBook
+        val controller = PendingEpubImport(this, {
+            actual = SelectionBook(EpubParser().openFile(file))
+            object : EpubSelectionBook by actual {
+                override suspend fun chapterUnits(id: String, includeDescendants: Boolean): List<EpubTextUnit> {
+                    pause.hold(id)
+                    return actual.chapterUnits(id, includeDescendants)
+                }
+            }
+        }, debounceMillis = 0)
+        controller.open(phase51Source)
+        val initial = controller.awaitReady()
+        val parent = initial.index.snapshot.chapters.single()
+        val (c, d) = parent.children
+        pause = PausedUnits(c.id)
+        try {
+            controller.toggleRow(chapter(c.id))
+            pause.started.await()
+            controller.toggleRow(chapter(parent.id))
+            controller.toggleRow(chapter(c.id))
+            assertFalse(controller.awaitReady().canConfirm)
+            pause.finish.complete(Unit)
+            val choice = controller.awaitConfirmed()
+            assertEquals(setOf(d.id), choice.selected.keys())
+            assertEquals("Content D".length.toLong(), choice.characters())
+            var transferred: ConfirmedEpubSelection? = null
+            assertTrue(controller.confirm(choice.selected) { transferred = it; true })
+            val result = checkNotNull(transferred)
+            try { assertEquals("Content D", result.extract().completeText) }
+            finally { result.release() }
+        } finally { pause.finish.complete(Unit); controller.cancel() }
+    }
+
+    @Test fun realInvalidChapterCannotReverseAnIndeterminateParentClick() = scenario {
+        val toc = group("Parent", link("../Setup/chapter.xhtml#missing", "X") +
+            link("../Setup/chapter.xhtml#good", "C"))
+        val file = book(toc, mapOf("chapter.xhtml" to "<p id='good'>Readable C</p>"))
+        val controller = open(file)
+        try {
+            val parent = controller.awaitReady().index.snapshot.chapters.single()
+            val (x, c) = parent.children
+            controller.toggleRow(chapter(c.id))
+            val before = controller.awaitConfirmed()
+            assertEquals(setOf(c.id), before.selected.keys())
+            assertEquals(EpubCheck.PARTIAL, before.projection().check(before.index.entries.first()))
+            controller.toggleRow(chapter(parent.id))
+            val after = controller.awaitReady { it.canConfirm && x.id in it.own }
+            assertEquals(setOf(c.id), after.selected.keys())
+            assertNull(after.own.getValue(x.id).id)
+            assertEquals(EpubCheck.ON, after.projection().check(after.index.entries.first()))
+            assertEquals("Readable C".length.toLong(), after.characters())
+        } finally { controller.cancel() }
+    }
+
+    @Test fun invalidStreamOpenAndSuccessfulCloseRemoveOnlyOwnedTemporaryFilesOnIo() = scenario {
+        val cache = temp.newFolder()
+        val invalid = fixture(temp.newFile(), "<not-an-epub-package/>", emptyMap())
+        val valid = book(link("../Setup/chapter.xhtml", "Chapter"), mapOf("chapter.xhtml" to "<p>Content</p>"))
+        val parser = EpubParser()
+        val closed = CompletableDeferred<String>()
+        Executors.newSingleThreadExecutor { Thread(it, "epub-fixture-io") }.asCoroutineDispatcher().use { io ->
+            val owner = Thread.currentThread().name
+            val controller = PendingEpubImport(this, { source ->
+                assertEquals("epub-fixture-io", Thread.currentThread().name)
+                val original = if (source == phase51Source) invalid else valid
+                val actual = SelectionBook(parser.openStream(cache, original.name) { original.inputStream() })
+                object : EpubSelectionBook by actual {
+                    override fun close() {
+                        actual.close()
+                        closed.complete(Thread.currentThread().name)
+                    }
+                }
+            }, io = io, debounceMillis = 0)
+            try {
+                controller.open(phase51Source)
+                val failure = controller.state.first { it is PendingEpubState.Failed } as PendingEpubState.Failed
+                assertEquals(EpubError.INVALID_PACKAGE, failure.issue)
+                assertTrue(cache.listFiles()!!.isEmpty())
+                assertTrue(invalid.isFile)
+                controller.open(phase51Source.copy(uri = "content://phase51/valid"))
+                controller.awaitReady()
+                assertEquals(1, cache.listFiles()!!.size)
+                controller.cancel()
+                val closingThread = closed.await()
+                assertEquals("epub-fixture-io", closingThread)
+                assertNotEquals(owner, closingThread)
+                assertTrue(cache.listFiles()!!.isEmpty())
+                assertTrue(valid.isFile)
+            } finally { controller.cancel() }
+        }
     }
 
     private fun CoroutineScope.open(file: File, parser: EpubParser = EpubParser()): PendingEpubImport {

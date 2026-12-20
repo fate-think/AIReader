@@ -7,8 +7,10 @@ import me.aireader.app.epub.EpubChapterNode
 import me.aireader.app.epub.EpubCompleteness
 import me.aireader.app.epub.EpubDirectorySnapshot
 import me.aireader.app.epub.EpubDirectoryVersion
+import me.aireader.app.epub.EpubError
 import me.aireader.app.epub.EpubMetadata
 import me.aireader.app.epub.EpubSelection
+import me.aireader.app.epub.EpubResourceFailure
 import me.aireader.app.epub.EpubTextUnit
 import me.aireader.app.epub.EpubTextUnitId
 import me.aireader.app.epub.EpubUnitSelection
@@ -70,7 +72,8 @@ internal data class EpubRowStatistic(
     val status: ChapterStatus = ChapterStatus.UNRESOLVED,
     val readFailed: Boolean = false,
     val sharedStart: Boolean = false,
-    val boundaryWarning: Boolean = false
+    val boundaryWarning: Boolean = false,
+    val retryable: Boolean = readFailed && status in setOf(ChapterStatus.MISSING_RESOURCE, ChapterStatus.PARTIAL)
 )
 
 internal data class EpubOwnBody(val id: EpubTextUnitId?, val statistic: EpubRowStatistic)
@@ -84,6 +87,7 @@ internal data class EpubDirectoryRow(
     val expanded: Boolean = false,
     val canExpand: Boolean = false,
     val contextOnly: Boolean = false,
+    val resolving: Boolean = false,
     val statistic: EpubRowStatistic = EpubRowStatistic()
 )
 
@@ -115,7 +119,9 @@ internal data class EpubSelectionState(
     val onlySelected: Boolean = false,
     val selected: EpubUnitSelection = EpubUnitSelection(index.snapshot.version, emptySet()),
     val selecting: Boolean = false,
-    val pendingChapters: Set<String> = emptySet(),
+    val choice: EpubChoicePlan? = null,
+    val visible: List<EpubRowKey> = emptyList(),
+    val retrying: Boolean = false,
     val own: Map<String, EpubOwnBody> = emptyMap(),
     val titles: Map<String, String> = emptyMap(),
     val statistics: Map<EpubRowKey, EpubRowStatistic> = emptyMap(),
@@ -132,11 +138,61 @@ internal data class EpubSelectionState(
 
     fun projection() = EpubDirectoryProjection(this)
 
+    fun supplementChosen(id: EpubTextUnitId): Boolean =
+        choice?.wantsSupplement(id, id in selected.unitIds) ?: (id in selected.unitIds)
+
+    fun retryTargets(): EpubRetryTargets {
+        if (onlySelected) return EpubRetryTargets()
+        val rowStats = linkedSetOf<EpubRowKey>()
+        val bodies = linkedSetOf<String>()
+        val visibleSupplements = (supplements as? EpubSupplements.Found)?.entries.orEmpty()
+        for (key in visible) {
+            when (key) {
+                is EpubRowKey.Chapter -> {
+                    val position = index.positions[key.id] ?: continue
+                    val entry = index.entries[position]
+                    if (!isRetryChapterVisible(entry)) continue
+                    if (own[key.id]?.let { it.id == null && it.statistic.retryable } == true) bodies.add(key.id)
+                }
+                is EpubRowKey.Supplement -> {
+                    if (statistics[key]?.retryable != true) continue
+                    if (visibleSupplements.none { it.id == key.id && it.title.contains(searchTerm, ignoreCase = true) }) continue
+                }
+                is EpubRowKey.Own -> continue // Its parent is the retry target when proof fails.
+            }
+            if (statistics[key]?.retryable == true) rowStats.add(key)
+        }
+        return EpubRetryTargets(rowStats, bodies)
+    }
+
+    private fun isRetryChapterVisible(entry: EpubDirectoryIndex.Entry): Boolean {
+        if (searchTerm.isNotEmpty()) {
+            return (titles[entry.node.id] ?: entry.node.title).contains(searchTerm, ignoreCase = true)
+        }
+        var parent = entry.parent
+        while (parent >= 0) {
+            val ancestor = index.entries[parent]
+            if (ancestor.node.id !in expanded) return false
+            parent = ancestor.parent
+        }
+        return true
+    }
+
     fun withDirectory(newIndex: EpubDirectoryIndex, hasGlobalWarning: Boolean): EpubSelectionState =
         if (newIndex.snapshot.version == version) this else EpubSelectionState(
             newIndex, metadata, fallback = true, globalWarning = hasGlobalWarning
         )
 }
+
+internal data class EpubRetryTargets(
+    val statistics: Set<EpubRowKey> = emptySet(),
+    val own: Set<String> = emptySet()
+) {
+    val isEmpty get() = statistics.isEmpty() && own.isEmpty()
+}
+
+internal fun EpubResourceFailure.canRetry() = spineProblem == null &&
+    error in setOf(EpubError.ACCESS, EpubError.INVALID_ARCHIVE, EpubError.MISSING_RESOURCE, EpubError.LIMIT)
 
 internal fun EpubTextUnit.hasCandidateBody(version: EpubDirectoryVersion) =
     id.version == version && status == ChapterStatus.AVAILABLE && ranges.isNotEmpty()
@@ -161,7 +217,10 @@ internal fun EpubSelection.lengthStatistic() = EpubRowStatistic(
         EpubCompleteness.UNRELIABLE_BOUNDARY -> ChapterStatus.UNRELIABLE_BOUNDARY
         EpubCompleteness.UNAVAILABLE -> ChapterStatus.MISSING_RESOURCE
     },
-    readFailed = failedResources.isNotEmpty()
+    readFailed = failedResources.isNotEmpty(),
+    retryable = completeness in setOf(EpubCompleteness.PARTIAL, EpubCompleteness.UNAVAILABLE) &&
+        unavailable.values.none { it == ChapterStatus.UNRELIABLE_BOUNDARY } &&
+        failedResources.any { it.canRetry() }
 )
 
 /** Prefix counts let parents share the same index for selection state, even in deep directories. */
@@ -170,6 +229,7 @@ internal class EpubDirectoryProjection(private val state: EpubSelectionState) {
     private val available = IntArray(entries.size + 1)
     private val checked = IntArray(entries.size + 1)
     private val unknown = IntArray(entries.size + 1)
+    private val pending = state.choice?.let { IntArray(entries.size + 1) }
     private val visiblePath = BooleanArray(entries.size)
     private val direct = BooleanArray(entries.size)
     private val visibleChild = BooleanArray(entries.size)
@@ -187,9 +247,16 @@ internal class EpubDirectoryProjection(private val state: EpubSelectionState) {
         entries.forEachIndexed { i, entry ->
             val own = state.own[entry.node.id]
             val chosen = own?.id?.let(selected::contains) == true
+            val unproved = entry.node.initialStatus != ChapterStatus.GROUP &&
+                (own == null || own.id == null && own.statistic.retryable)
+            val potential = own?.id != null || unproved
+            val wanted = potential && (state.choice?.wantsChapter(i, chosen) ?: chosen)
             available[i + 1] = available[i] + if (own?.id != null) 1 else 0
-            checked[i + 1] = checked[i] + if (chosen) 1 else 0
-            unknown[i + 1] = unknown[i] + if (own == null && entry.node.initialStatus != ChapterStatus.GROUP) 1 else 0
+            checked[i + 1] = checked[i] + if (wanted) 1 else 0
+            unknown[i + 1] = unknown[i] + if (unproved) 1 else 0
+            if (pending != null) {
+                pending[i + 1] = pending[i] + if (state.choice?.affectsChapter(i) == true) 1 else 0
+            }
             val hit = matches(title(entry))
             if (searching && hit) chapterHits.add(entry.node.id)
             direct[i] = hit && (!state.onlySelected || chosen)
@@ -209,7 +276,7 @@ internal class EpubDirectoryProjection(private val state: EpubSelectionState) {
         val count = checked[entry.end] - checked[start]
         return when {
             count == 0 -> EpubCheck.OFF
-            count == available[entry.end] - available[start] && unknown[entry.end] == unknown[start] -> EpubCheck.ON
+            count == available[entry.end] - available[start] + unknown[entry.end] - unknown[start] -> EpubCheck.ON
             else -> EpubCheck.PARTIAL
         }
     }
@@ -236,18 +303,21 @@ internal class EpubDirectoryProjection(private val state: EpubSelectionState) {
             val onlyOwn = state.onlySelected && node.children.isEmpty()
             add(EpubDirectoryRow(
                 key, title(entry), entry.depth,
-                if (onlyOwn) EpubCheck.ON else check(entry),
+                check(entry),
                 selectable = !contextOnly && canSelect && (!state.onlySelected || onlyOwn) &&
                     (node.children.isNotEmpty() || own?.id != null || statistic.status !in unavailableLeafStatuses),
                 expanded = open,
                 canExpand = node.children.isNotEmpty() && !filtering,
                 contextOnly = contextOnly,
+                resolving = pending != null && pending[entry.end] != pending[i],
                 statistic = statistic
             ))
             if (open && node.children.isNotEmpty() && own?.id != null && direct[i]) {
                 add(EpubDirectoryRow(
                     EpubRowKey.Own(node.id), "本级正文", entry.depth + 1,
-                    if (ownSelected) EpubCheck.ON else EpubCheck.OFF, selectable = true,
+                    if (state.choice?.wantsChapter(i, ownSelected) ?: ownSelected) EpubCheck.ON else EpubCheck.OFF,
+                    selectable = true,
+                    resolving = state.choice?.affectsChapter(i) == true,
                     statistic = own.statistic
                 ))
             }

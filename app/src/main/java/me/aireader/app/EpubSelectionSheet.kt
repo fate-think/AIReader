@@ -155,7 +155,7 @@ private fun DirectoryContent(
 ) {
     // Keep projection independent of progress changes and avoid deriving a subtree per row.
     val projection = remember(state.index, state.query, state.onlySelected, state.selected, state.own,
-        state.expanded, state.titles, state.statistics, state.supplements) { state.projection() }
+        state.expanded, state.titles, state.statistics, state.supplements, state.choice) { state.projection() }
     val rows = remember(projection) { projection.rows() }
     val supplementRows = projection.visibleSupplements
     val rowKeys = remember(rows, supplementRows, state.version) {
@@ -220,9 +220,8 @@ private fun DirectoryContent(
                 }
             }
             items(rows, key = { it.key.stableKey(state.version) }) { row ->
-                val chapterId = (row.key as? EpubRowKey.Chapter)?.id
                 DirectoryRow(row, row.key in state.statisticsInProgress, numberFormat,
-                    resolving = chapterId != null && chapterId in state.pendingChapters,
+                    resolving = row.resolving,
                     onChoose = { controller.toggleRow(row.key) },
                     onExpand = (row.key as? EpubRowKey.Chapter)?.let { key ->
                         { controller.toggleExpanded(key.id) }
@@ -236,9 +235,11 @@ private fun DirectoryContent(
             items(supplementRows, key = { EpubRowKey.Supplement(it.id).stableKey(state.version) }) { item ->
                 val rowKey = EpubRowKey.Supplement(item.id)
                 DirectoryRow(EpubDirectoryRow(rowKey, item.title, 0,
-                    if (item.id in state.selected.unitIds) EpubCheck.ON else EpubCheck.OFF,
+                    if (state.supplementChosen(item.id)) EpubCheck.ON else EpubCheck.OFF,
                     selectable = true, statistic = state.statistics[rowKey] ?: EpubRowStatistic()),
-                    rowKey in state.statisticsInProgress, numberFormat, onChoose = { controller.toggleRow(rowKey) })
+                    rowKey in state.statisticsInProgress, numberFormat,
+                    onChoose = { controller.toggleRow(rowKey) },
+                    resolving = state.choice?.affectsSupplement(item.id) == true)
             }
         }
         HorizontalDivider()
@@ -280,8 +281,8 @@ private fun EpubActions(state: EpubSelectionState, controller: PendingEpubImport
                 })
             }
         }
-        if (state.statistics.values.any { it.readFailed }) item("retry-stats") {
-            AssistChip(onClick = controller::retryVisibleStatistics,
+        if (!state.retryTargets().isEmpty) item("retry-stats") {
+            AssistChip(onClick = controller::retryVisibleStatistics, enabled = !state.retrying,
                 label = { Text("重试可见统计", maxLines = 1) })
         }
         item("selected-only") {

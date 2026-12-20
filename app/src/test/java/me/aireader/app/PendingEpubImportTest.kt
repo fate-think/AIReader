@@ -123,17 +123,31 @@ class PendingEpubImportTest {
 
     @Test fun directoryFallbackUsesValidatedSnapshotAndRejectsOldVersion() = scenario {
         val book = TestBook()
-        val previous = book.directorySnapshot
-        book.validate = {
-            previous.copy(version = EpubDirectoryVersion(previous.version.sessionId, 1), source = EpubDirectory.SPINE)
-        }
         val controller = controller(book)
         controller.open(source)
-        val view = controller.awaitReady()
-        assertTrue(view.fallback)
-        assertTrue(view.selected.unitIds.isEmpty())
-        assertFalse(controller.confirm(EpubUnitSelection(previous.version, setOf(EpubTextUnitId(previous.version, "first"))), null))
-        controller.cancel()
+        controller.awaitReady()
+        controller.toggleRow(chapter("first"))
+        val previous = controller.awaitConfirmed()
+        book.directorySnapshot = book.directorySnapshot.copy(
+            version = EpubDirectoryVersion(previous.version.sessionId, 1), source = EpubDirectory.SPINE)
+        controller.setVisible(previous.version, listOf(chapter("first")))
+        val fresh = controller.awaitReady { it.version != previous.version }
+        assertTrue(fresh.fallback)
+        assertTrue(fresh.selected.unitIds.isEmpty())
+        controller.toggleRow(chapter("first"))
+        val selectable = controller.awaitConfirmed()
+        assertTrue(selectable.canConfirm)
+        assertEquals(setOf("first"), selectable.selected.keys())
+        var transfers = 0
+        assertFalse(controller.confirm(previous.selected) { transfers++; true })
+        assertEquals(0, transfers)
+        assertEquals(0, book.closes.get())
+        assertEquals(selectable.selected, controller.awaitReady().selected)
+        var accepted: ConfirmedEpubSelection? = null
+        assertTrue(controller.confirm(selectable.selected) { accepted = it; transfers++; true })
+        assertEquals(1, transfers)
+        checkNotNull(accepted).release()
+        assertEquals(1, book.closes.get())
     }
 
     @Test fun oldSelectionStatisticsCannotOverwriteNewerSelection() = scenario {
@@ -209,8 +223,12 @@ class PendingEpubImportTest {
             controller.toggleRow(chapter("first"))
             started.await()
             controller.toggleRow(chapter("other"))
-            assertEquals(setOf("first", "other"), controller.awaitReady().pendingChapters)
-            assertTrue(controller.awaitReady().selected.unitIds.isEmpty())
+            val pending = controller.awaitReady()
+            val plan = checkNotNull(pending.choice)
+            val assigned = pending.index.entries.withIndex().filter { plan.affectsChapter(it.index) }
+                .mapTo(hashSetOf()) { it.value.node.id }
+            assertEquals(setOf("first", "other"), assigned)
+            assertTrue(pending.selected.unitIds.isEmpty())
             finish.complete(Unit)
             assertEquals(setOf("first", "other"), controller.awaitConfirmed().selected.keys())
         } finally {
@@ -410,9 +428,7 @@ class PendingEpubImportTest {
         }
     }
 
-    @Test fun repeatedLifecycleObservationKeepsOpenBookAndCancelPreservesDraft() = scenario {
-        val draft = ArticleDocument.plain("original text")
-        val reader = ReaderState(document = draft)
+    @Test fun repeatedLifecycleObservationKeepsOpenBook() = scenario {
         var opens = 0
         val book = TestBook()
         val controller = PendingEpubImport(this, { opens++; book },
@@ -429,7 +445,6 @@ class PendingEpubImportTest {
         book.closed.await()
         controller.toggleRow(chapter("first"))
         assertEquals(PendingEpubState.Idle, controller.state.value)
-        assertSame(draft, reader.document)
     }
 
     private fun CoroutineScope.controller(book: TestBook) = PendingEpubImport(this, { book },
@@ -447,16 +462,16 @@ internal suspend fun PendingEpubImport.awaitReady(predicate: (EpubSelectionState
 
 internal suspend fun PendingEpubImport.awaitConfirmed() = awaitReady { it.canConfirm }
 
-private fun EpubUnitSelection.keys() = unitIds.mapTo(hashSetOf()) { it.key }
+internal fun EpubUnitSelection.keys() = unitIds.mapTo(hashSetOf()) { it.key }
 private fun EpubSelectionState.parentCheck() = projection().check(index.entries[index.positions.getValue("parent")])
 
-private class TestBook : EpubSelectionBook {
-    private val initial = directoryView()
+internal class TestBook(initial: EpubSelectionState = directoryView()) : EpubSelectionBook {
     override var directorySnapshot = initial.index.snapshot
     override val metadata = initial.metadata
     override val warnings = emptyList<EpubWarning>()
     val closes = AtomicInteger()
     val closed = CompletableDeferred<Unit>()
+    var onClose: () -> Unit = {}
     val unavailable = mutableMapOf<String, ChapterStatus>()
     var scanCalls = 0
     var validate: suspend () -> EpubDirectorySnapshot = { directorySnapshot }
@@ -482,8 +497,11 @@ private class TestBook : EpubSelectionBook {
         beforeChapterCount(ids)
         return ids.map {
             val unit = unit(it, directorySnapshot.version)
-            val length = if (unit.status == ChapterStatus.AVAILABLE) ChapterLength.Counted(32L)
-                else ChapterLength.Failed(unit.status)
+            val length = when (unit.status) {
+                ChapterStatus.AVAILABLE -> ChapterLength.Counted(32L)
+                ChapterStatus.NO_TEXT -> ChapterLength.Empty
+                else -> ChapterLength.Failed(unit.status)
+            }
             EpubResolvedChapter(it, it, unit.status, unit.ranges, length = length, version = unit.id.version)
         }
     }
@@ -510,6 +528,7 @@ private class TestBook : EpubSelectionBook {
 
     override fun close() {
         closes.incrementAndGet()
+        onClose()
         closed.complete(Unit)
     }
 }

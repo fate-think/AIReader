@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -108,7 +109,8 @@ internal class PendingEpubImport(
     private val openBook: suspend (EpubImportSource) -> EpubSelectionBook,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     private val indexing: CoroutineDispatcher = Dispatchers.Default,
-    private val debounceMillis: Long = 180
+    private val debounceMillis: Long = 180,
+    private val waitForDebounce: suspend (Long) -> Unit = { delay(it) }
 ) {
     private val mutable = MutableStateFlow<PendingEpubState>(PendingEpubState.Idle)
     val state: StateFlow<PendingEpubState> = mutable
@@ -116,28 +118,23 @@ internal class PendingEpubImport(
     private class Slot(val source: EpubImportSource) {
         var book: EpubSelectionBook? = null
         var loading: Job? = null
+        var lifetime: Job? = null
         var running: Running? = null
-        var choice: Work.Choose? = null
         var count: Work.Count? = null
+        var waitingCount: Work.Count? = null
         var debounce: Job? = null
         var scanRequested = false
-        var visible = emptyList<EpubRowKey>()
+        var retry = EpubRetryTargets()
         var preferred: String? = null
         val attemptedOwn = hashSetOf<String>()
     }
 
-    private data class Intent(
-        val roots: List<EpubDirectoryIndex.Entry>,
-        val supplements: Set<EpubTextUnitId> = emptySet(),
-        val toggle: Boolean = false
-    )
-
     // Each work instance is a request token, including requests for the same set of unit IDs.
     private sealed interface Work {
-        class Choose(val intents: List<Intent>, val roots: List<EpubDirectoryIndex.Entry>) : Work
+        class Choose(val roots: List<EpubDirectoryIndex.Entry>) : Work
         class Count(val selection: EpubUnitSelection) : Work
         class Scan : Work
-        class Browse(val keys: List<EpubRowKey>, val discoverOwn: List<String>) : Work
+        class Browse(val keys: List<EpubRowKey>, val discoverOwn: List<String>, val retrying: Boolean = false) : Work
     }
 
     private class Running(val work: Work, val job: Job)
@@ -150,13 +147,24 @@ internal class PendingEpubImport(
         val slot = Slot(source)
         active = slot
         mutable.value = PendingEpubState.Loading(source, EpubLoadingStep.OPENING)
+        slot.lifetime = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                // Also release a registered session if the owner cancels its scope before onCleared.
+                if (active === slot) cancel()
+            }
+        }
+        if (active !== slot) return
         launchLoading(slot) {
             var unclaimed: EpubSelectionBook? = null
             try {
-                val book = openBook(source)
-                unclaimed = book
+                // Register ownership inside IO. Returning through withContext may lose a successful
+                // return value on cancellation, so its result does not carry the resource.
+                withContext(io) { unclaimed = openBook(source) }
                 currentCoroutineContext().ensureActive()
                 if (active === slot) {
+                    val book = checkNotNull(unclaimed)
                     slot.book = book
                     unclaimed = null
                     validate(slot, book, book.directorySnapshot)
@@ -198,7 +206,8 @@ internal class PendingEpubImport(
         if (previous != null && previous.version != snapshot.version) {
             publish(previous.withDirectory(index, globalWarning))
         } else if (previous != null) {
-            val recovered = previous.copy(index = index, selecting = false, pendingChapters = emptySet(), globalWarning = globalWarning)
+            val recovered = previous.copy(index = index, selecting = false, choice = null,
+                visible = emptyList(), retrying = false, globalWarning = globalWarning)
             updateSelection(slot, recovered, recovered.selected.unitIds)
         } else {
             publish(EpubSelectionState(index, book.metadata,
@@ -215,9 +224,10 @@ internal class PendingEpubImport(
 
     private fun takeBook(slot: Slot): EpubSelectionBook? {
         active = null
+        slot.lifetime?.cancel()
         slot.loading?.cancel()
         slot.running?.job?.cancel()
-        slot.debounce?.cancel()
+        discardCount(slot)
         return slot.book.also { slot.book = null }
     }
 
@@ -270,11 +280,11 @@ internal class PendingEpubImport(
         val view = ready ?: return
         if (version != view.version) return
         val next = keys.distinct().take(VISIBLE_LIMIT)
-        if (slot.visible == next) return
-        slot.visible = next
+        if (view.visible == next) return
+        publish(view.copy(visible = next))
         val running = slot.running?.work as? Work.Browse
         val chapters = next.mapNotNullTo(hashSetOf()) { (it as? EpubRowKey.Chapter)?.id }
-        if (running != null && running.keys.none { it in next } &&
+        if (running != null && !running.retrying && running.keys.none { it in next } &&
             running.discoverOwn.none { it in chapters && it in view.expanded } &&
             running.keys.none { it is EpubRowKey.Chapter && it.id == slot.preferred }) {
             slot.running?.job?.cancel()
@@ -285,33 +295,42 @@ internal class PendingEpubImport(
     fun toggleRow(key: EpubRowKey) {
         val view = ready ?: return
         fun matches(title: String) = title.contains(view.searchTerm, ignoreCase = true)
-        val entry = when (key) {
-            is EpubRowKey.Chapter -> view.index.positions[key.id]?.let(view.index.entries::get)
+        when (key) {
+            is EpubRowKey.Chapter -> {
+                val position = view.index.positions[key.id] ?: return
+                val entry = view.index.entries[position]
+                if (!matches(view.titles[key.id] ?: entry.node.title)) return
+                if (view.onlySelected) {
+                    val id = view.own[key.id]?.id ?: return
+                    if (entry.node.children.isEmpty() && id in view.selected.unitIds) {
+                        choose(view, EpubChoiceAction.REMOVE, ownPosition = position)
+                    }
+                } else {
+                    choose(view, view.projection().check(entry).clickAction(), roots = listOf(entry))
+                }
+            }
             is EpubRowKey.Own -> {
                 val id = view.own[key.id]?.id ?: return
-                val node = view.index.entries[view.index.positions.getValue(key.id)].node
-                if (matches(view.titles[key.id] ?: node.title) &&
-                    (!view.onlySelected || id in view.selected.unitIds)) toggleUnit(id)
-                return
+                val position = view.index.positions.getValue(key.id)
+                val node = view.index.entries[position].node
+                if (!matches(view.titles[key.id] ?: node.title)) return
+                val selected = id in view.selected.unitIds
+                if (view.onlySelected && !selected) return
+                val wanted = view.choice?.wantsChapter(position, selected) ?: selected
+                val action = if (view.onlySelected || wanted) EpubChoiceAction.REMOVE else EpubChoiceAction.ADD
+                choose(view, action, ownPosition = position)
             }
             is EpubRowKey.Supplement -> {
                 val eligible = (view.supplements as? EpubSupplements.Found)?.entries?.any {
                     it.id == key.id && matches(it.title)
                 } == true
-                if (eligible && (!view.onlySelected || key.id in view.selected.unitIds)) toggleUnit(key.id)
-                return
+                if (!eligible || view.onlySelected && key.id !in view.selected.unitIds) return
+                val action = if (view.onlySelected || view.supplementChosen(key.id)) EpubChoiceAction.REMOVE
+                    else EpubChoiceAction.ADD
+                choose(view, action, supplements = setOf(key.id))
             }
-        } ?: return
-        if (!matches(view.titles[entry.node.id] ?: entry.node.title)) return
-        if (view.onlySelected) {
-            val id = view.own[entry.node.id]?.id ?: return
-            if (entry.node.children.isEmpty() && id in view.selected.unitIds) toggleUnit(id)
-        } else {
-            choose(Intent(listOf(entry), toggle = true))
         }
     }
-
-    private fun toggleUnit(id: EpubTextUnitId) = choose(Intent(emptyList(), setOf(id), toggle = true))
 
     fun selectAll() {
         val view = ready ?: return
@@ -319,81 +338,75 @@ internal class PendingEpubImport(
         val projection = view.projection()
         val chapters = if (view.searchTerm.isEmpty()) view.index.snapshot.chapters.mapTo(hashSetOf()) { it.id }
             else projection.chapterHits
-        choose(Intent(view.index.disjointRoots(chapters), projection.visibleSupplements.mapTo(linkedSetOf()) { it.id }))
+        choose(view, EpubChoiceAction.ADD, roots = view.index.disjointRoots(chapters),
+            supplements = projection.visibleSupplements.mapTo(linkedSetOf()) { it.id })
     }
 
     fun selectSupplements() {
         val view = ready ?: return
         if (view.onlySelected) return
-        choose(Intent(emptyList(), view.projection().visibleSupplements.mapTo(linkedSetOf()) { it.id }))
+        choose(view, EpubChoiceAction.ADD, supplements = view.projection().visibleSupplements.mapTo(linkedSetOf()) { it.id })
     }
 
-    private fun choose(intent: Intent) {
+    private fun choose(
+        view: EpubSelectionState,
+        action: EpubChoiceAction,
+        roots: List<EpubDirectoryIndex.Entry> = emptyList(),
+        ownPosition: Int? = null,
+        supplements: Set<EpubTextUnitId> = emptySet()
+    ) {
         val slot = active ?: return
-        val view = ready ?: return
-        if (intent.roots.isEmpty() && intent.supplements.isEmpty()) return
-        val before = slot.choice?.intents.orEmpty()
-        val same = before.indexOfLast { it == intent }
-        val withoutDuplicate = before.filterIndexed { index, _ -> index != same }
-        val intents = if (same >= 0 && intent.toggle) withoutDuplicate else withoutDuplicate + intent
-        val chapters = intents.flatMap { it.roots }.mapTo(linkedSetOf()) { it.node.id }
-        val roots = view.index.disjointRoots(chapters)
-        val unknown = roots.any { root ->
-            view.index.subtree(root).any { it.node.id !in view.own && it.node.initialStatus != ChapterStatus.GROUP }
-        }
-        cancelSelectionWork(slot)
-        if (!unknown) {
-            applyChoice(slot, view, intents, emptyMap())
+        if (roots.isEmpty() && ownPosition == null && supplements.isEmpty()) return
+        val plan = (view.choice ?: EpubChoicePlan(view.index.entries.size))
+            .write(view.index, roots, ownPosition, supplements, action)
+        advanceChoice(slot, view.copy(choice = plan, notice = null), proofFinished = false)
+    }
+
+    private fun advanceChoice(slot: Slot, view: EpubSelectionState, proofFinished: Boolean) {
+        val plan = checkNotNull(view.choice)
+        if (plan.proofRoots(view).isNotEmpty()) {
+            discardCount(slot)
+            publish(view.copy(selecting = true))
+            val running = slot.running
+            val proving = running?.work as? Work.Choose
+            if (!proofFinished && proving != null && !plan.needsProofIn(view, proving.roots)) {
+                running?.job?.cancel()
+            } else {
+                interruptForSelection(slot)
+            }
+            pump(slot)
             return
         }
-        // Resolve only the latest combined intent. A new click may cancel the pending toggle
-        // for that row, without discarding independent selections still being resolved.
-        slot.choice = Work.Choose(intents, roots)
-        publish(view.copy(selecting = true, pendingChapters = chapters, notice = null))
-        pump(slot)
-    }
-
-    private fun cancelSelectionWork(slot: Slot) {
-        slot.choice = null
-        slot.count = null
-        slot.debounce?.cancel()
-        val running = slot.running?.work
-        if (running != null && running !is Work.Scan) slot.running?.job?.cancel()
-        if (running is Work.Scan) {
-            slot.scanRequested = true
-            slot.running?.job?.cancel()
-        }
-    }
-
-    private fun applyChoice(slot: Slot, view: EpubSelectionState, intents: List<Intent>,
-                            facts: Map<String, EpubOwnBody>) {
-        val own = view.own + facts
-        val selected = view.selected.unitIds.toMutableSet()
-        var excluded = false
-        for (intent in intents) {
-            val ids = intent.supplements.toMutableSet()
-            for (root in intent.roots) {
-                for (entry in view.index.subtree(root)) {
-                    val body = own[entry.node.id]
-                    body?.id?.let(ids::add)
-                    if (body?.statistic?.status in unavailableBodyStatuses) excluded = true
-                }
-            }
-            if (ids.isEmpty()) excluded = true
-            if (intent.toggle && selected.containsAll(ids)) selected.removeAll(ids) else selected.addAll(ids)
-        }
-        updateSelection(slot, view.copy(own = own, selecting = false, pendingChapters = emptySet(), notice =
-            if (excluded) EpubSelectionNotice.SOME_UNAVAILABLE else null), selected)
+        val ids = plan.apply(view)
+        val excluded = plan.excludedBody(view)
+        updateSelection(slot, view.copy(selecting = false, choice = null,
+            notice = if (excluded) EpubSelectionNotice.SOME_UNAVAILABLE else null), ids,
+            cancelProof = !proofFinished)
     }
 
     fun clearSelection() {
         val slot = active ?: return
         val view = ready ?: return
-        cancelSelectionWork(slot)
-        updateSelection(slot, view.copy(selecting = false, pendingChapters = emptySet(), notice = null), emptySet())
+        updateSelection(slot, view.copy(selecting = false, choice = null, notice = null),
+            emptySet(), cancelProof = true)
     }
 
-    private fun updateSelection(slot: Slot, view: EpubSelectionState, ids: Set<EpubTextUnitId>) {
+    private fun discardCount(slot: Slot) {
+        slot.count = null
+        slot.waitingCount = null
+        slot.debounce?.cancel()
+        slot.debounce = null
+    }
+
+    private fun interruptForSelection(slot: Slot) {
+        val running = slot.running ?: return
+        if (running.work is Work.Choose) return
+        if (running.work is Work.Scan) slot.scanRequested = true
+        running.job.cancel()
+    }
+
+    private fun updateSelection(slot: Slot, view: EpubSelectionState, ids: Set<EpubTextUnitId>,
+                                cancelProof: Boolean = false) {
         val request = EpubUnitSelection(view.version, ids)
         val oldTotal = view.total
         val nextTotal = when {
@@ -401,42 +414,40 @@ internal class PendingEpubImport(
             oldTotal is EpubTotal.Measured && oldTotal.value.request == request -> oldTotal
             else -> EpubTotal.Counting
         }
+        discardCount(slot)
         publish(view.copy(selected = request, total = nextTotal))
         if (nextTotal == EpubTotal.Counting) queueCount(slot, request, debounceMillis)
+        val job = slot.running
+        if (job != null && (job.work is Work.Choose && cancelProof ||
+                job.work is Work.Count && nextTotal != EpubTotal.Counting)) {
+            job.job.cancel()
+        }
         pump(slot)
     }
 
     private fun queueCount(slot: Slot, request: EpubUnitSelection, waitMillis: Long) {
         val work = Work.Count(request)
-        slot.debounce?.cancel()
-        slot.debounce = scope.launch {
-            if (waitMillis > 0) delay(waitMillis)
-            if (active !== slot || ready?.selected != request || ready?.selecting != false) return@launch
-            slot.count = work
-            when (slot.running?.work) {
-                is Work.Scan -> {
-                    slot.scanRequested = true
-                    slot.running?.job?.cancel()
-                }
-                is Work.Browse -> slot.running?.job?.cancel()
-                else -> Unit
-            }
+        slot.waitingCount = work
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            if (waitMillis > 0) waitForDebounce(waitMillis)
+            if (slot.waitingCount !== work) return@launch
+            slot.waitingCount = null
+            slot.debounce = null
+            if (active === slot && ready?.selected == request && ready?.selecting == false) slot.count = work
             pump(slot)
         }
+        slot.debounce = job
+        interruptForSelection(slot)
+        job.start()
     }
 
     fun retryVisibleStatistics() {
         val slot = active ?: return
         val view = ready ?: return
-        val failed = slot.visible.filter { key ->
-            view.statistics[key]?.readFailed == true ||
-                key is EpubRowKey.Chapter && view.own[key.id]?.statistic?.readFailed == true
-        }
-        val ids = failed.mapNotNull { (it as? EpubRowKey.Chapter)?.id }.filterTo(hashSetOf()) {
-            view.own[it]?.id == null && view.own[it]?.statistic?.readFailed == true
-        }
-        slot.attemptedOwn.removeAll(ids)
-        publish(view.copy(statistics = view.statistics - failed.toSet(), own = view.own - ids))
+        val targets = view.retryTargets()
+        if (view.retrying || targets.isEmpty) return
+        slot.retry = targets
+        publish(view.copy(retrying = true))
         pump(slot)
     }
 
@@ -478,8 +489,13 @@ internal class PendingEpubImport(
         val view = ready ?: return
         val book = slot.book ?: return
         if (active !== slot || slot.running != null || refreshIfChanged(slot, book, view)) return
-        val work = slot.choice ?: slot.count ?: if (slot.scanRequested) Work.Scan() else browse(slot, view)
-        if (work == null) return
+        val work = when {
+            view.choice != null -> Work.Choose(view.choice.proofRoots(view))
+            slot.waitingCount != null -> return
+            slot.count != null -> slot.count
+            slot.scanRequested -> Work.Scan()
+            else -> browse(slot, view)
+        } ?: return
         if (work is Work.Scan) slot.scanRequested = false
         lateinit var running: Running
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -507,8 +523,11 @@ internal class PendingEpubImport(
     }
 
     private fun browse(slot: Slot, view: EpubSelectionState): Work.Browse? {
+        if (!slot.retry.isEmpty) {
+            return Work.Browse(slot.retry.statistics.take(CHAPTER_BATCH), slot.retry.own.take(OWN_BATCH), retrying = true)
+        }
         if (view.onlySelected) return null
-        val order = (listOfNotNull(slot.preferred?.let { EpubRowKey.Chapter(it) }) + slot.visible).distinct()
+        val order = (listOfNotNull(slot.preferred?.let { EpubRowKey.Chapter(it) }) + view.visible).distinct()
         val keys = order.filter { key ->
             if (key in view.statistics || key is EpubRowKey.Own) return@filter false
             if (key !is EpubRowKey.Chapter) return@filter true
@@ -528,8 +547,8 @@ internal class PendingEpubImport(
             is Work.Choose -> {
                 val facts = withContext(indexing) { book.resolveOwns(initial, work.roots) }
                 if (current(slot, running, book, initial)) {
-                    slot.choice = null
-                    applyChoice(slot, checkNotNull(ready), work.intents, facts)
+                    val latest = checkNotNull(ready)
+                    advanceChoice(slot, latest.copy(own = latest.own + facts), proofFinished = true)
                 }
             }
             is Work.Count -> {
@@ -556,6 +575,7 @@ internal class PendingEpubImport(
                     val view = checkNotNull(ready)
                     publish(view.copy(own = view.own + result.own,
                         titles = view.titles + result.titles,
+                        retrying = finishRetry(slot, work),
                         statistics = mergeStatistics(view, result.statistics)))
                 }
             }
@@ -566,7 +586,7 @@ internal class PendingEpubImport(
         if (active !== slot || slot.running !== running || running.job.isCancelled ||
             ready?.version != view.version || refreshIfChanged(slot, book, view)) return false
         return when (val work = running.work) {
-            is Work.Choose -> slot.choice === work
+            is Work.Choose -> ready?.choice != null
             is Work.Count -> slot.count === work && ready?.selected == work.selection
             else -> true
         }
@@ -575,12 +595,11 @@ internal class PendingEpubImport(
     private fun refreshIfChanged(slot: Slot, book: EpubSelectionBook, view: EpubSelectionState): Boolean {
         val snapshot = book.directorySnapshot
         if (snapshot.version == view.version && snapshot.validated) return false
-        slot.choice = null
-        slot.count = null
-        slot.debounce?.cancel()
+        mutable.value = PendingEpubState.Loading(slot.source, EpubLoadingStep.VALIDATING, snapshot)
+        discardCount(slot)
         slot.running?.job?.cancel()
         slot.scanRequested = false
-        slot.visible = emptyList()
+        slot.retry = EpubRetryTargets()
         slot.preferred = null
         slot.attemptedOwn.clear()
         launchLoading(slot) { validate(slot, book, snapshot, previous = view) }
@@ -599,7 +618,10 @@ internal class PendingEpubImport(
         } else {
             val own = view.own.toMutableMap()
             for ((id, status) in total.unavailable) if (own[id]?.id?.let(invalid::contains) == true) {
-                own[id] = EpubOwnBody(null, EpubRowStatistic(ChapterLength.Failed(status), status))
+                val retryable = status in setOf(ChapterStatus.MISSING_RESOURCE, ChapterStatus.PARTIAL) &&
+                    total.failedResources.any { it.canRetry() }
+                own[id] = EpubOwnBody(null, EpubRowStatistic(ChapterLength.Failed(status), status,
+                    readFailed = retryable, retryable = retryable))
             }
             updateSelection(slot, view.copy(own = own, notice = EpubSelectionNotice.SELECTION_CHANGED),
                 work.selection.unitIds - invalid)
@@ -611,8 +633,7 @@ internal class PendingEpubImport(
         val stale = error.epubError() == EpubError.STALE_SELECTION
         when (work) {
             is Work.Choose -> {
-                slot.choice = null
-                updateSelection(slot, view.copy(selecting = false, pendingChapters = emptySet(), notice = if (stale)
+                updateSelection(slot, view.copy(selecting = false, choice = null, notice = if (stale)
                     EpubSelectionNotice.SELECTION_CHANGED else EpubSelectionNotice.SELECTION_FAILED), view.selected.unitIds)
             }
             is Work.Count -> {
@@ -624,12 +645,22 @@ internal class PendingEpubImport(
             is Work.Browse -> {
                 slot.attemptedOwn.addAll(work.discoverOwn)
                 if (slot.preferred?.let(work.discoverOwn::contains) == true) slot.preferred = null
-                val failures = work.keys.associateWith {
-                    EpubRowStatistic(ChapterLength.Failed(ChapterStatus.MISSING_RESOURCE), readFailed = true)
-                }
-                publish(view.copy(statistics = mergeStatistics(view, failures)))
+                val failure = error.epubError().rowFailure()
+                val failures = work.keys.associateWith { failure }
+                val bodyFailures = work.discoverOwn.filter { view.own[it]?.id == null }
+                    .associateWith { EpubOwnBody(null, failure) }
+                publish(view.copy(statistics = mergeStatistics(view, failures), own = view.own + bodyFailures,
+                    retrying = finishRetry(slot, work)))
             }
         }
+    }
+
+    private fun finishRetry(slot: Slot, work: Work.Browse): Boolean {
+        if (work.retrying) {
+            slot.retry = EpubRetryTargets(slot.retry.statistics - work.keys.toSet(),
+                slot.retry.own - work.discoverOwn.toSet())
+        }
+        return !slot.retry.isEmpty
     }
 
     private fun mergeStatistics(view: EpubSelectionState, updates: Map<EpubRowKey, EpubRowStatistic>) =

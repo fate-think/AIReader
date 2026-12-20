@@ -38,7 +38,7 @@ internal suspend fun EpubSelectionBook.browseStats(
         own[id] = ownBody(id, state.version)
     }
     for (key in keys.filterIsInstance<EpubRowKey.Supplement>()) {
-        statistics[key] = singleStatistic(key.id) ?: unreadable
+        statistics[key] = singleStatistic(key.id)
     }
     return EpubBrowseStats(statistics, own, titles)
 }
@@ -58,8 +58,8 @@ internal suspend fun EpubSelectionBook.resolveOwns(
         val units = try {
             chapterUnits(entry.node.id, includeDescendants = true)
         } catch (error: EpubException) {
-            if (error.code != EpubError.LIMIT) throw error
-            // A single oversized subtree must not hide readable siblings or descendants.
+            if (!error.code.rowFailure().retryable) throw error
+            // A subtree read failure must not hide readable siblings or descendants.
             val id = entry.node.id
             if (id !in state.own) updated[id] = ownBody(id, version)
             for (child in entry.node.children) {
@@ -104,12 +104,13 @@ private suspend fun EpubSelectionBook.ownBody(id: String, version: EpubDirectory
     if (unit != null && unit.id.version != version) throw EpubException(EpubError.STALE_SELECTION)
     if (unit != null && unit.hasCandidateBody(version)) certify(unit) else unit.withoutBody()
 } catch (error: EpubException) {
-    if (error.code != EpubError.LIMIT) throw error
-    EpubOwnBody(null, unreadable)
+    val failure = error.code.rowFailure()
+    if (!failure.retryable) throw error
+    EpubOwnBody(null, failure)
 }
 
 private suspend fun EpubSelectionBook.certify(unit: EpubTextUnit): EpubOwnBody {
-    val stat = (singleStatistic(unit.id) ?: unreadable).copy(sharedStart = unit.sharesStart)
+    val stat = singleStatistic(unit.id).copy(sharedStart = unit.sharesStart)
     return EpubOwnBody(unit.id.takeIf { stat.isCompleteBody() }, stat)
 }
 
@@ -132,7 +133,7 @@ private suspend fun EpubSelectionBook.countBatch(
     val results = try {
         countChapters(ids)
     } catch (error: EpubException) {
-        if (error.code != EpubError.LIMIT) throw error
+        if (!error.code.rowFailure().retryable) throw error
         if (ids.size == 1) return mapOf(ids.single() to null)
         val ordered = ids.toList()
         val middle = ordered.size / 2
@@ -144,13 +145,14 @@ private suspend fun EpubSelectionBook.countBatch(
     return results.associateBy { it.id }
 }
 
-private suspend fun EpubSelectionBook.singleStatistic(id: EpubTextUnitId): EpubRowStatistic? {
+private suspend fun EpubSelectionBook.singleStatistic(id: EpubTextUnitId): EpubRowStatistic {
     val request = EpubUnitSelection(id.version, setOf(id))
     val result = try {
         countSelection(request)
     } catch (error: EpubException) {
-        if (error.code != EpubError.LIMIT) throw error
-        return null
+        val failure = error.code.rowFailure()
+        if (!failure.retryable) throw error
+        return failure
     }
     if (result.request != request || result.version != id.version) throw EpubException(EpubError.STALE_SELECTION)
     return result.lengthStatistic()
@@ -159,11 +161,26 @@ private suspend fun EpubSelectionBook.singleStatistic(id: EpubTextUnitId): EpubR
 private fun EpubResolvedChapter.rowStatistic() = EpubRowStatistic(
     length, status, readFailed = failedResources.isNotEmpty(),
     sharedStart = warnings.any { it.chapterId == id && it.code == EpubWarningCode.SHARED_START },
-    boundaryWarning = warnings.any { it.chapterId == id && it.code in boundaryWarnings }
+    boundaryWarning = warnings.any { it.chapterId == id && it.code in boundaryWarnings },
+    retryable = status !in setOf(ChapterStatus.NO_TEXT, ChapterStatus.UNSUPPORTED, ChapterStatus.ENCRYPTED,
+        ChapterStatus.UNRELIABLE_BOUNDARY) && failedResources.any { it.canRetry() } &&
+        warnings.none { it.chapterId == id && it.code in invalidAnchorWarnings }
 )
 
-private val unreadable = EpubRowStatistic(ChapterLength.Failed(ChapterStatus.MISSING_RESOURCE),
-    ChapterStatus.MISSING_RESOURCE, readFailed = true)
+internal fun EpubError.rowFailure(): EpubRowStatistic {
+    val retryable = this in setOf(EpubError.ACCESS, EpubError.INVALID_ARCHIVE, EpubError.MISSING_RESOURCE, EpubError.LIMIT)
+    val status = when (this) {
+        EpubError.ENCRYPTED -> ChapterStatus.ENCRYPTED
+        EpubError.UNSUPPORTED -> ChapterStatus.UNSUPPORTED
+        else -> if (retryable) ChapterStatus.MISSING_RESOURCE else ChapterStatus.INVALID_TARGET
+    }
+    return EpubRowStatistic(ChapterLength.Failed(status), status, readFailed = retryable, retryable = retryable)
+}
+
+private val unreadable = EpubError.LIMIT.rowFailure()
+
+private val invalidAnchorWarnings = setOf(EpubWarningCode.MISSING_ANCHOR, EpubWarningCode.DUPLICATE_ANCHOR,
+    EpubWarningCode.UNRELIABLE_BOUNDARY)
 
 private val boundaryWarnings = setOf(
     EpubWarningCode.OUT_OF_ORDER, EpubWarningCode.UNRELIABLE_BOUNDARY,
