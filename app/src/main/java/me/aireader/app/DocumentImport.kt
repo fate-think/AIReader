@@ -50,6 +50,7 @@ sealed interface DocumentImportState {
     class Selecting(internal val expected: ArticleDocument) : DocumentImportState
     data object DiscardPickerResult : DocumentImportState
     class Loading : DocumentImportState
+    class EpubPending internal constructor(internal val source: EpubImportSource) : DocumentImportState
     class ChoosingEncoding internal constructor(
         internal val target: DocumentImportTarget,
         internal val file: DocumentFile,

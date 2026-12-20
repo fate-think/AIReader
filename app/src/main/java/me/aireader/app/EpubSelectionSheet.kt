@@ -1,0 +1,447 @@
+package me.aireader.app
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.text.NumberFormat
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+import me.aireader.app.epub.ChapterLength
+import me.aireader.app.epub.ChapterStatus
+import me.aireader.app.epub.EpubCompleteness
+import me.aireader.app.epub.EpubError
+import me.aireader.app.epub.EpubUnitSelection
+
+private enum class EpubSheetExit { CANCEL, CONFIRM }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun EpubSelectionSheet(
+    controller: PendingEpubImport,
+    state: PendingEpubState,
+    onCancel: () -> Unit,
+    onChooseAgain: () -> Unit,
+    onConfirm: (EpubUnitSelection) -> Boolean
+) {
+    if (state == PendingEpubState.Idle) return
+    val scope = rememberCoroutineScope()
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+    val density = LocalDensity.current
+    val ime = WindowInsets.ime
+    var exit by remember { mutableStateOf<EpubSheetExit?>(null) }
+    val latestCancel by rememberUpdatedState(onCancel)
+    var sheetImeVisible by remember { mutableStateOf(false) }
+    val shouldProtect: () -> Boolean = {
+        val latest = (controller.state.value as? PendingEpubState.Ready)?.selection
+        latest?.protectDismissal == true || sheetImeVisible || ime.getBottom(density) > 0
+    }
+    val latestProtected by rememberUpdatedState(shouldProtect)
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { target ->
+        target != SheetValue.Hidden || exit != null || !latestProtected()
+    })
+    fun cancel() {
+        if (exit != null) return
+        exit = EpubSheetExit.CANCEL
+        focus.clearFocus()
+        keyboard?.hide()
+        latestCancel()
+    }
+    ModalBottomSheet(
+        sheetState = sheet,
+        onDismissRequest = dismiss@{
+            if (exit != null) return@dismiss
+            if (sheetImeVisible || ime.getBottom(density) > 0) {
+                keyboard?.hide()
+                if (!sheet.isVisible) scope.launch { sheet.show() }
+                return@dismiss
+            }
+            // In Material 3 1.3 the scrim/drag callbacks run after the sheet hides.
+            // Back dispatches the callback even if confirmValueChange vetoed hide().
+            if (!sheet.isVisible && latestProtected()) {
+                scope.launch { sheet.show() }
+            } else {
+                cancel()
+            }
+        }
+    ) {
+        val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+        SideEffect { sheetImeVisible = keyboardVisible }
+        BoxWithConstraints(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
+            .padding(horizontal = 16.dp).testTag("epubSelectionSheet")) {
+            val compact = maxHeight < with(LocalDensity.current) { 430.sp.toDp() } || keyboardVisible
+            val veryCompact = maxHeight < with(LocalDensity.current) { 240.sp.toDp() }
+            val singleToolbar = maxHeight < with(LocalDensity.current) { 175.sp.toDp() }
+            when (state) {
+                is PendingEpubState.Loading -> Column(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetHeading("选择章节", ::cancel)
+                    Text(when (state.step) {
+                        EpubLoadingStep.OPENING -> "正在打开电子书…"
+                        EpubLoadingStep.VALIDATING -> "正在检查目录…"
+                        EpubLoadingStep.LOADING_CHAPTERS -> "正在加载章节…"
+                    }, style = MaterialTheme.typography.bodyMedium)
+                    state.source.displayName?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                    TextButton(onClick = ::cancel) { Text("取消") }
+                }
+                is PendingEpubState.Failed -> Column(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetHeading("选择章节", ::cancel)
+                    Text(state.issue.message(), color = MaterialTheme.colorScheme.error)
+                    Button(onClick = {
+                        if (exit == null) {
+                            exit = EpubSheetExit.CANCEL
+                            onChooseAgain()
+                        }
+                    }) { Text("重新选择文件") }
+                }
+                is PendingEpubState.Ready -> key(state.selection.version) {
+                    DirectoryContent(state.selection, controller, compact, veryCompact, singleToolbar, ::cancel) { request ->
+                        if (exit == null) {
+                            exit = EpubSheetExit.CONFIRM
+                            if (onConfirm(request)) {
+                                focus.clearFocus()
+                                keyboard?.hide()
+                            } else {
+                                exit = null
+                            }
+                        }
+                    }
+                }
+                PendingEpubState.Idle -> Unit
+            }
+        }
+    }
+}
+
+@Composable
+private fun SheetHeading(title: String, close: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+        TextButton(onClick = close, modifier = Modifier.testTag("closeEpubSelection")) {
+            Text("关闭", maxLines = 1)
+        }
+    }
+}
+
+@Composable
+private fun DirectoryContent(
+    state: EpubSelectionState,
+    controller: PendingEpubImport,
+    compact: Boolean,
+    veryCompact: Boolean,
+    singleToolbar: Boolean,
+    cancel: () -> Unit,
+    confirm: (EpubUnitSelection) -> Unit
+) {
+    // Keep projection independent of progress changes and avoid deriving a subtree per row.
+    val projection = remember(state.index, state.query, state.onlySelected, state.selected, state.own,
+        state.expanded, state.titles, state.statistics, state.supplements) { state.projection() }
+    val rows = remember(projection) { projection.rows() }
+    val supplementRows = projection.visibleSupplements
+    val rowKeys = remember(rows, supplementRows, state.version) {
+        (rows.map { it.key } + supplementRows.map { EpubRowKey.Supplement(it.id) })
+            .associateBy { it.stableKey(state.version) }
+    }
+    val latestKeys by rememberUpdatedState(rowKeys)
+    val list = rememberLazyListState()
+    val numberFormat = remember { NumberFormat.getIntegerInstance() }
+    LaunchedEffect(list, state.version) {
+        snapshotFlow {
+            list.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.let(latestKeys::get) }
+        }.collectLatest {
+            delay(65)
+            controller.setVisible(state.version, it)
+        }
+    }
+
+    val query by rememberUpdatedState(state.query)
+    val searchField = remember(controller) {
+        movableContentOf<Modifier, Boolean> { modifier, narrow ->
+            OutlinedTextField(
+                value = query,
+                onValueChange = controller::setQuery,
+                placeholder = {
+                    Text(if (narrow) "搜索章节" else "搜索章节标题",
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
+                trailingIcon = if (narrow || query.isEmpty()) null else ({
+                    TextButton(onClick = { controller.setQuery("") }) { Text("清空", maxLines = 1) }
+                }),
+                singleLine = true, modifier = modifier.testTag("epubSearch")
+            )
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(bottom = if (veryCompact) 0.dp else 8.dp)) {
+        if (!compact) SheetHeading("选择章节", cancel)
+        if (!singleToolbar) searchField(Modifier.fillMaxWidth(), false)
+        if (!compact) EpubActions(state, controller, projection)
+        LazyColumn(
+            Modifier.fillMaxWidth().weight(1f, fill = false).testTag("epubDirectory"),
+            state = list, contentPadding = PaddingValues(vertical = 4.dp)
+        ) {
+            if (compact) {
+                item("epub-heading") { SheetHeading("选择章节", cancel) }
+                item("epub-actions") { EpubActions(state, controller, projection) }
+                if (veryCompact) item("epub-total") { EpubTotalText(state, controller, numberFormat) }
+            }
+            item("epub-metadata") { EpubBookInfo(state, numberFormat) }
+            if (state.searchTerm.isNotEmpty() && !state.onlySelected && projection.chapterHits.isNotEmpty()) {
+                item("epub-search-scope") {
+                    SecondaryText("选择匹配的父级章节时，将同时选择其可用子章节。")
+                }
+            }
+            if (rows.isEmpty() && supplementRows.isEmpty()) {
+                item("epub-empty") {
+                    SecondaryText(when {
+                        state.onlySelected && state.selected.unitIds.isEmpty() -> "尚未选择任何正文"
+                        state.searchTerm.isNotEmpty() -> "未找到匹配的章节"
+                        else -> "目录中没有可显示的章节"
+                    })
+                }
+            }
+            items(rows, key = { it.key.stableKey(state.version) }) { row ->
+                val chapterId = (row.key as? EpubRowKey.Chapter)?.id
+                DirectoryRow(row, row.key in state.statisticsInProgress, numberFormat,
+                    resolving = chapterId != null && chapterId in state.pendingChapters,
+                    onChoose = { controller.toggleRow(row.key) },
+                    onExpand = (row.key as? EpubRowKey.Chapter)?.let { key ->
+                        { controller.toggleExpanded(key.id) }
+                    })
+            }
+            if (!state.onlySelected || supplementRows.isNotEmpty()) {
+                item("epub-supplement-heading") {
+                    SupplementHeading(state, controller, supplementRows)
+                }
+            }
+            items(supplementRows, key = { EpubRowKey.Supplement(it.id).stableKey(state.version) }) { item ->
+                val rowKey = EpubRowKey.Supplement(item.id)
+                DirectoryRow(EpubDirectoryRow(rowKey, item.title, 0,
+                    if (item.id in state.selected.unitIds) EpubCheck.ON else EpubCheck.OFF,
+                    selectable = true, statistic = state.statistics[rowKey] ?: EpubRowStatistic()),
+                    rowKey in state.statisticsInProgress, numberFormat, onChoose = { controller.toggleRow(rowKey) })
+            }
+        }
+        HorizontalDivider()
+        if (!veryCompact) {
+            EpubTotalText(state, controller, numberFormat)
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            if (singleToolbar) searchField(Modifier.weight(2f), true)
+            OutlinedButton(onClick = cancel, modifier = Modifier.weight(1f).testTag("cancelEpubSelection")) {
+                Text("取消", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Button(onClick = { confirm(state.selected) }, enabled = state.canConfirm,
+                modifier = Modifier.weight(1f).testTag("confirmEpubSelection")) {
+                Text("确认选择", maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpubActions(state: EpubSelectionState, controller: PendingEpubImport, projection: EpubDirectoryProjection) {
+    LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (!state.onlySelected) item("select-all") {
+            val searching = state.searchTerm.isNotEmpty()
+            AssistChip(onClick = controller::selectAll,
+                enabled = if (searching) projection.chapterHits.isNotEmpty() || projection.visibleSupplements.isNotEmpty()
+                    else state.index.entries.isNotEmpty() || projection.visibleSupplements.isNotEmpty(),
+                label = { Text(if (searching) "全选搜索结果" else "全选", maxLines = 1) })
+        }
+        item("clear-selection") {
+            AssistChip(onClick = controller::clearSelection, enabled = state.selected.unitIds.isNotEmpty() || state.selecting,
+                label = { Text("清除选择", maxLines = 1) })
+        }
+        if (!state.onlySelected && state.searchTerm.isEmpty() && state.index.expandable.isNotEmpty()) {
+            item("expand") {
+                AssistChip(onClick = controller::toggleAllExpanded, label = {
+                    Text(if (state.expanded.containsAll(state.index.expandable)) "全部折叠" else "全部展开", maxLines = 1)
+                })
+            }
+        }
+        if (state.statistics.values.any { it.readFailed }) item("retry-stats") {
+            AssistChip(onClick = controller::retryVisibleStatistics,
+                label = { Text("重试可见统计", maxLines = 1) })
+        }
+        item("selected-only") {
+            FilterChip(selected = state.onlySelected, onClick = controller::toggleOnlySelected,
+                label = { Text("仅看已选", maxLines = 1) }, modifier = Modifier.testTag("epubSelectedOnly"))
+        }
+    }
+}
+
+@Composable
+private fun EpubBookInfo(state: EpubSelectionState, number: NumberFormat) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(state.metadata.title.ifBlank { state.metadata.displayName }, style = MaterialTheme.typography.titleMedium,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val authors = state.metadata.authors.filter(String::isNotBlank).joinToString("、")
+        Text(listOf(authors, "EPUB", "目录共 ${number.format(state.index.entries.size)} 项")
+            .filter(String::isNotEmpty).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (state.fallback) SecondaryText("已使用备用目录。")
+        if (state.globalWarning) SecondaryText("部分正文可能无法读取，仍可选择其他可用章节。")
+    }
+}
+
+@Composable
+private fun DirectoryRow(
+    row: EpubDirectoryRow,
+    counting: Boolean,
+    number: NumberFormat,
+    onChoose: () -> Unit,
+    onExpand: (() -> Unit)? = null,
+    resolving: Boolean = false
+) {
+    val isOwn = row.key is EpubRowKey.Own
+    Row(Modifier.fillMaxWidth().padding(start = (row.depth.coerceAtMost(4) * 12).dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (!row.contextOnly) {
+            TriStateCheckbox(state = when (row.check) {
+                EpubCheck.OFF -> ToggleableState.Off
+                EpubCheck.PARTIAL -> ToggleableState.Indeterminate
+                EpubCheck.ON -> ToggleableState.On
+            }, onClick = onChoose, enabled = row.selectable,
+                modifier = Modifier.size(48.dp).semantics { contentDescription = row.title })
+        }
+        val label = if (resolving) "正在处理选择…" else row.statistic.label(counting, number)
+        Column(Modifier.weight(1f).heightIn(min = 48.dp).clickable(enabled = row.selectable, onClick = onChoose)
+            .padding(vertical = 4.dp), verticalArrangement = Arrangement.Center) {
+            if (isOwn) {
+                Surface(shape = MaterialTheme.shapes.small, color = MaterialTheme.colorScheme.secondaryContainer) {
+                    Text(row.title, Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.labelMedium,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+            } else {
+                Text(row.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            if (!row.contextOnly) SecondaryText(label)
+        }
+        if (row.canExpand && onExpand != null) {
+            IconButton(onClick = onExpand, modifier = Modifier.size(48.dp).semantics {
+                contentDescription = if (row.expanded) "折叠 ${row.title}" else "展开 ${row.title}"
+            }) { ExpandCollapseArrow(row.expanded) }
+        }
+    }
+}
+
+@Composable
+private fun SupplementHeading(
+    state: EpubSelectionState, controller: PendingEpubImport, visible: List<EpubSupplementRow>
+) {
+    Column(Modifier.padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("未列入目录的正文", style = MaterialTheme.typography.titleSmall)
+        when (val supplements = state.supplements) {
+            EpubSupplements.Idle -> TextButton(onClick = controller::scanSupplements) { Text("查找未列入目录的正文") }
+            EpubSupplements.Scanning -> {
+                SecondaryText("正在查找补充正文…")
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            }
+            EpubSupplements.Failed -> TextButton(onClick = controller::scanSupplements) { Text("查找失败，重试") }
+            is EpubSupplements.Found -> {
+                if (!supplements.complete) SecondaryText("部分正文无法确认归属或读取。")
+                if (supplements.entries.isEmpty() && supplements.complete) SecondaryText("未发现补充正文")
+                if (visible.isNotEmpty() && !state.onlySelected) {
+                    TextButton(onClick = controller::selectSupplements,
+                        enabled = visible.any { it.id !in state.selected.unitIds }) { Text("选择显示的补充正文") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EpubTotalText(state: EpubSelectionState, controller: PendingEpubImport, number: NumberFormat) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+        val result = (state.total as? EpubTotal.Measured)?.value
+        val totalLabel = when {
+            state.selecting -> "正在处理选择…"
+            result?.completeness == EpubCompleteness.COMPLETE -> "${number.format(result.displayCharacterCount)} 字"
+            result?.completeness == EpubCompleteness.PARTIAL ->
+                "已知 ${number.format(result.displayCharacterCount)} 字 · 选择不完整"
+            result?.completeness == EpubCompleteness.NO_TEXT -> "选择没有正文"
+            result != null -> "所选正文不可用或归属不明确"
+            state.total == EpubTotal.Counting -> "正在计算合计…"
+            state.total == EpubTotal.Failed -> "无法计算所选正文"
+            else -> "尚未选择正文"
+        }
+        Text("已选 ${number.format(state.selected.unitIds.size)} 项 · $totalLabel",
+            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("epubSelectionTotal"))
+        val capacityLabel = when (result?.capacityHint()) {
+            EpubCapacityHint.EXCEEDS_TOTAL -> "所选正文超过单次导入容量，请减少选择内容。"
+            EpubCapacityHint.NEEDS_SPLIT -> "所选正文超过单份编辑器容量，导入时需要切分。"
+            EpubCapacityHint.SUGGEST_SPLIT -> "正文较长，建议切分后阅读。"
+            null -> null
+        }
+        if (capacityLabel != null && !state.selecting) SecondaryText(capacityLabel)
+        when (state.notice) {
+            EpubSelectionNotice.SOME_UNAVAILABLE -> SecondaryText("不可用或无正文的章节未加入选择。")
+            EpubSelectionNotice.SELECTION_FAILED -> SecondaryText("无法完成这次选择，请重试或缩小范围。")
+            EpubSelectionNotice.SELECTION_CHANGED -> SecondaryText("部分选择已失效，请检查后重新选择。")
+            null -> Unit
+        }
+        if (state.total == EpubTotal.Failed && !state.selecting) {
+            TextButton(onClick = controller::retryTotal) { Text("重试统计") }
+        }
+    }
+}
+
+@Composable
+private fun SecondaryText(text: String) {
+    Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+private fun EpubRowStatistic.label(counting: Boolean, number: NumberFormat): String {
+    val base = when (val value = length) {
+        is ChapterLength.Counted -> "${number.format(value.displayCharacterCount)} 字"
+        is ChapterLength.Partial -> "已知 ${number.format(value.known.displayCharacterCount)} 字 · 部分不可用"
+        ChapterLength.Empty -> "无正文"
+        else -> when {
+            counting -> "计算中…"
+            status == ChapterStatus.UNRELIABLE_BOUNDARY -> "正文范围不明确"
+            status == ChapterStatus.ENCRYPTED -> "正文受保护"
+            status == ChapterStatus.PARTIAL -> "部分正文不可用"
+            readFailed || status == ChapterStatus.MISSING_RESOURCE -> "正文读取失败"
+            length is ChapterLength.Failed || status in setOf(ChapterStatus.INVALID_TARGET, ChapterStatus.UNSUPPORTED) -> "章节不可用"
+            status == ChapterStatus.NO_TEXT -> "无正文"
+            else -> "待统计"
+        }
+    }
+    return when {
+        sharedStart -> "$base · 共享正文起点"
+        boundaryWarning && length is ChapterLength.Counted -> "$base · 目录位置异常"
+        else -> base
+    }
+}
+
+private fun EpubError.message() = when (this) {
+    EpubError.ACCESS -> "无法打开所选文件，请重新选择。"
+    EpubError.INVALID_ARCHIVE -> "无法识别此 EPUB，文件格式可能有误或已损坏。"
+    EpubError.INVALID_PACKAGE, EpubError.UNSUPPORTED -> "无法识别该 EPUB 文件。"
+    EpubError.LIMIT -> "EPUB 文件超过当前支持的容量限制。"
+    EpubError.ENCRYPTED -> "此电子书包含受保护的正文，暂无法导入。"
+    EpubError.STALE_SELECTION -> "目录已更新，请重新选择章节。"
+    EpubError.CLOSED -> "电子书会话已关闭，请重新选择。"
+    else -> "无法读取有效的 EPUB 目录。"
+}

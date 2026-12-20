@@ -22,6 +22,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import me.aireader.app.epub.AndroidEpubSource
+import me.aireader.app.epub.EpubUnitSelection
 import okhttp3.Call
 
 internal val Context.dataStore by preferencesDataStore("reader_settings")
@@ -135,6 +137,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var readingJob: Job? = null
     private var documentImportJob: Job? = null
     private val documentReader = SafDocumentReader(context.contentResolver)
+    private val epubSource = AndroidEpubSource(context)
+    internal val epubImport = PendingEpubImport(viewModelScope, openBook = { source ->
+        SelectionBook(epubSource.open(Uri.parse(source.uri)))
+    })
     private val documentImportNoticeChannel = Channel<Int>(Channel.CONFLATED)
     internal val documentImportNotices = documentImportNoticeChannel.receiveAsFlow()
     private var followupOrigin: ReadingFollowupOrigin? = null
@@ -517,7 +523,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile = documentReader::read) {
+    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile = documentReader::read) =
+        completeDocumentSelection(uri, read, inspectEpub = false)
+
+    internal fun completeDebugDocumentSelection(uri: Uri?) =
+        completeDocumentSelection(uri, documentReader::read, inspectEpub = true)
+
+    private fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile, inspectEpub: Boolean) {
         val selection = _state.value.documentImport
         if (selection === DocumentImportState.DiscardPickerResult) {
             updateDocumentImport(DocumentImportState.Idle)
@@ -530,6 +542,9 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
         val target = DocumentImportTarget(selection.expected)
         loadDocument(target) {
+            if (inspectEpub) {
+                documentReader.epubCandidate(uri)?.let { return@loadDocument DocumentImportState.EpubPending(it) }
+            }
             val file = read(uri)
             try {
                 nextDocumentStep(target, decodeDocument(file, null))
@@ -607,6 +622,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                     offerDocumentReplacement(target, next.replacement)
                 } else {
                     updateDocumentImport(next)
+                    if (next is DocumentImportState.EpubPending) epubImport.open(next.source)
                 }
             } catch (cancelled: CancellationException) {
                 if (_state.value.documentImport === loading) updateDocumentImport(DocumentImportState.Idle)
@@ -673,9 +689,28 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             is DocumentImportState.Selecting -> DocumentImportState.DiscardPickerResult
             else -> DocumentImportState.Idle
         }
+        if (_state.value.documentImport is DocumentImportState.EpubPending) epubImport.cancel()
         updateDocumentImport(next)
         documentImportJob?.cancel()
         documentImportJob = null
+    }
+
+    internal fun cancelEpubImport(pending: DocumentImportState.EpubPending) {
+        if (_state.value.documentImport === pending) cancelDocumentImport()
+    }
+
+    internal fun confirmEpubSelection(pending: DocumentImportState.EpubPending, selection: EpubUnitSelection,
+                                      receive: ((ConfirmedEpubSelection) -> Boolean)?): Boolean {
+        if (_state.value.documentImport !== pending) return false
+        val accepted = epubImport.confirm(selection, receive)
+        if (_state.value.documentImport === pending && epubImport.state.value == PendingEpubState.Idle) {
+            updateDocumentImport(DocumentImportState.Idle)
+        }
+        return accepted
+    }
+
+    internal fun finishDebugEpubSelection(result: ConfirmedEpubSelection) {
+        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { result.release() }
     }
 
     private fun canCommitDocumentImport(expected: ArticleDocument): Boolean {
@@ -982,6 +1017,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        epubImport.cancel()
         readingCall?.cancel()
         testCall?.cancel()
         super.onCleared()

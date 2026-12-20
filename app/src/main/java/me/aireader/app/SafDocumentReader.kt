@@ -13,46 +13,50 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 
 internal class SafDocumentReader(private val resolver: ContentResolver) {
-    suspend fun read(uri: Uri): DocumentFile = coroutineScope {
-        if (uri.scheme != ContentResolver.SCHEME_CONTENT) {
-            throw DocumentImportException(DocumentImportIssue.ACCESS)
+    private data class Metadata(val name: String?, val mimeType: String?, val size: Long?)
+
+    suspend fun read(uri: Uri): DocumentFile = access(uri) { signal, checkCancelled ->
+        val (name, mimeType, size) = metadata(uri, signal)
+        val format = TextDocumentReader.format(name, mimeType)
+        TextDocumentReader.checkSize(size)
+        val file = resolver.openAssetFileDescriptor(uri, "r", signal)
+            ?: throw DocumentImportException(DocumentImportIssue.READ)
+        val bytes = file.use { asset ->
+            asset.createInputStream().use { input -> TextDocumentReader.read(input, size, checkCancelled) }
         }
+        DocumentFile(DocumentSource(name, format, uri.toString(), mimeType, bytes.size.toLong()), bytes)
+    }
+
+    suspend fun epubCandidate(uri: Uri): EpubImportSource? = access(uri) { signal, _ ->
+        val (name, mimeType) = metadata(uri, signal)
+        if (EpubImportSource.matches(name, mimeType)) EpubImportSource(uri.toString(), name, mimeType) else null
+    }
+
+    private fun metadata(uri: Uri, signal: CancellationSignal): Metadata {
+        val mimeType = try { resolver.getType(uri) } catch (_: UnsupportedOperationException) { null }
+        val cursor = try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null, signal)
+        } catch (_: UnsupportedOperationException) {
+            null
+        }
+        return cursor?.use {
+            if (!it.moveToFirst()) return@use null
+            val nameColumn = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeColumn = it.getColumnIndex(OpenableColumns.SIZE)
+            val name = if (nameColumn >= 0) it.getString(nameColumn)?.takeIf(String::isNotBlank) else null
+            val size = if (sizeColumn >= 0 && !it.isNull(sizeColumn)) it.getLong(sizeColumn).takeIf { value -> value >= 0 } else null
+            Metadata(name, mimeType, size)
+        } ?: Metadata(null, mimeType, null)
+    }
+
+    private suspend fun <T> access(uri: Uri, read: (CancellationSignal, () -> Unit) -> T): T = coroutineScope {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) throw DocumentImportException(DocumentImportIssue.ACCESS)
         val signal = CancellationSignal()
         val cancelProvider = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { signal.cancel() }
         }
         try {
-            runInterruptible(Dispatchers.IO) {
-                val mimeType = try { resolver.getType(uri) } catch (_: UnsupportedOperationException) { null }
-                var name: String? = null
-                var size: Long? = null
-                val metadata = try {
-                    resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
-                        null, null, null, signal)
-                } catch (_: UnsupportedOperationException) {
-                    null
-                }
-                metadata?.use { cursor ->
-                    if (cursor.moveToFirst()) {
-                        val nameColumn = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                        val sizeColumn = cursor.getColumnIndex(OpenableColumns.SIZE)
-                        if (nameColumn >= 0) name = cursor.getString(nameColumn)?.takeIf { it.isNotBlank() }
-                        if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) {
-                            size = cursor.getLong(sizeColumn).takeIf { it >= 0 }
-                        }
-                    }
-                }
-                val format = TextDocumentReader.format(name, mimeType)
-                TextDocumentReader.checkSize(size)
-                val file = resolver.openAssetFileDescriptor(uri, "r", signal)
-                    ?: throw DocumentImportException(DocumentImportIssue.READ)
-                val bytes = file.use { asset ->
-                    asset.createInputStream().use { input ->
-                        TextDocumentReader.read(input, size) { coroutineContext.ensureActive() }
-                    }
-                }
-                DocumentFile(DocumentSource(name, format, uri.toString(), mimeType, bytes.size.toLong()), bytes)
-            }
+            runInterruptible(Dispatchers.IO) { read(signal) { coroutineContext.ensureActive() } }
         } finally {
             cancelProvider.cancel()
         }
