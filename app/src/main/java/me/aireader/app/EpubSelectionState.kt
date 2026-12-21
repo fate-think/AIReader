@@ -140,6 +140,9 @@ internal data class EpubSelectionState(
     fun supplementChosen(id: EpubTextUnitId): Boolean =
         choice?.wantsSupplement(id, id in selected.unitIds) ?: (id in selected.unitIds)
 
+    fun canSelectShownSupplements(visible: List<EpubSupplementRow>): Boolean =
+        !onlySelected && visible.any { !supplementChosen(it.id) }
+
     fun retryTargets(): EpubRetryTargets {
         if (onlySelected) return EpubRetryTargets()
         val rowStats = linkedSetOf<EpubRowKey>()

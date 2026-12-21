@@ -1,5 +1,6 @@
 package me.aireader.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,6 +15,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -28,7 +31,6 @@ import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.launch
 import me.aireader.app.epub.ChapterLength
 import me.aireader.app.epub.ChapterStatus
 import me.aireader.app.epub.EpubCompleteness
@@ -59,41 +61,39 @@ internal fun EpubSelectionSheet(
     onConfirm: (EpubUnitSelection) -> Boolean
 ) {
     if (state == PendingEpubState.Idle) return
-    val scope = rememberCoroutineScope()
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focus = LocalFocusManager.current
-    val density = LocalDensity.current
-    val ime = WindowInsets.ime
     var exit by remember { mutableStateOf<EpubSheetExit?>(null) }
     val latestCancel by rememberUpdatedState(onCancel)
-    var sheetImeVisible by remember { mutableStateOf(false) }
     val sheet = rememberModalBottomSheetState(
         skipPartiallyExpanded = true,
         confirmValueChange = ::allowEpubSheetTransition
     )
-    fun cancel() {
-        if (exit != null) return
-        exit = EpubSheetExit.CANCEL
-        focus.clearFocus()
-        keyboard?.hide()
-        latestCancel()
-    }
     ModalBottomSheet(
         sheetState = sheet,
         dragHandle = null,
-        onDismissRequest = dismiss@{
-            if (exit != null) return@dismiss
-            if (sheetImeVisible || ime.getBottom(density) > 0) {
-                keyboard?.hide()
-                scope.launch { sheet.expand() }
-                return@dismiss
-            }
-            // Material 3 1.3.2 dispatches Back here even when the Hidden transition is vetoed.
-            cancel()
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
+        onDismissRequest = {},
+        contentWindowInsets = {
+            BottomSheetDefaults.windowInsets.union(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
         }
     ) {
-        val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-        SideEffect { sheetImeVisible = keyboardVisible }
+        val keyboard = LocalSoftwareKeyboardController.current
+        val focus = LocalFocusManager.current
+        val density = LocalDensity.current
+        val ime = WindowInsets.ime
+        val keyboardVisible = ime.getBottom(density) > 0
+        fun cancel() {
+            if (exit != null) return
+            exit = EpubSheetExit.CANCEL
+            focus.clearFocus()
+            keyboard?.hide()
+            latestCancel()
+        }
+        // Handle Back in the dialog before Material can animate towards Hidden.
+        BackHandler {
+            if (exit == null) {
+                if (ime.getBottom(density) > 0) keyboard?.hide() else cancel()
+            }
+        }
         BoxWithConstraints(Modifier.fillMaxWidth().nestedScroll(EpubSheetScrollBoundary)
             .navigationBarsPadding().imePadding()
             .padding(start = 16.dp, top = 8.dp, end = 16.dp).testTag("epubSelectionSheet")) {
@@ -125,7 +125,8 @@ internal fun EpubSelectionSheet(
                     }) { Text("重新选择文件") }
                 }
                 is PendingEpubState.Ready -> key(state.selection.version) {
-                    DirectoryContent(state.selection, controller, compact, veryCompact, singleToolbar, ::cancel) { request ->
+                    DirectoryContent(state.selection, controller, compact, veryCompact, singleToolbar,
+                        keyboardVisible, ::cancel) { request ->
                         if (exit == null) {
                             exit = EpubSheetExit.CONFIRM
                             if (onConfirm(request)) {
@@ -160,6 +161,7 @@ private fun DirectoryContent(
     compact: Boolean,
     veryCompact: Boolean,
     singleToolbar: Boolean,
+    keyboardVisible: Boolean,
     cancel: () -> Unit,
     confirm: (EpubUnitSelection) -> Unit
 ) {
@@ -175,6 +177,18 @@ private fun DirectoryContent(
     val latestKeys by rememberUpdatedState(rowKeys)
     val list = rememberLazyListState()
     val numberFormat = remember { NumberFormat.getIntegerInstance() }
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val ime = WindowInsets.ime
+    var unfilteredHeight by remember(configuration.screenWidthDp, configuration.orientation, density) {
+        mutableIntStateOf(0)
+    }
+    // Keep the resting list height when filtering would make the expanded sheet shorter.
+    val listHeight = when {
+        state.searchTerm.isNotEmpty() -> Modifier.heightIn(min = with(density) { unfilteredHeight.toDp() })
+        !keyboardVisible -> Modifier.onSizeChanged { if (ime.getBottom(density) == 0) unfilteredHeight = it.height }
+        else -> Modifier
+    }
     LaunchedEffect(list, state.version) {
         snapshotFlow {
             list.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.let(latestKeys::get) }
@@ -206,7 +220,7 @@ private fun DirectoryContent(
         if (!singleToolbar) searchField(Modifier.fillMaxWidth(), false)
         if (!compact) EpubActions(state, controller, projection)
         LazyColumn(
-            Modifier.fillMaxWidth().weight(1f, fill = false).testTag("epubDirectory"),
+            Modifier.fillMaxWidth().weight(1f, fill = false).then(listHeight).testTag("epubDirectory"),
             state = list, contentPadding = PaddingValues(vertical = 4.dp)
         ) {
             if (compact) {
@@ -375,7 +389,7 @@ private fun SupplementHeading(
                 if (supplements.entries.isEmpty() && supplements.complete) SecondaryText("未发现补充正文")
                 if (visible.isNotEmpty() && !state.onlySelected) {
                     TextButton(onClick = controller::selectSupplements,
-                        enabled = visible.any { it.id !in state.selected.unitIds }) { Text("选择显示的补充正文") }
+                        enabled = state.canSelectShownSupplements(visible)) { Text("选择显示的补充正文") }
                 }
             }
         }

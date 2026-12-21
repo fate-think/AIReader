@@ -101,6 +101,24 @@ class EpubSelectionStateTest {
         assertTrue(view.select().projection().visibleSupplements.isEmpty())
     }
 
+    @Test fun bulkSupplementButtonFollowsPendingDirectionsForShownRows() {
+        val initial = directoryView()
+        val id = EpubTextUnitId(initial.version, "supplement:1")
+        val visible = listOf(EpubSupplementRow(id, "Appendix"))
+        val available = initial.copy(supplements = EpubSupplements.Found(visible, true))
+        val selected = available.copy(selected = available.selected.copy(unitIds = setOf(id)))
+        val choice = EpubChoicePlan(initial.index.entries.size)
+        val add = choice.write(initial.index, emptyList(), null, setOf(id), EpubChoiceAction.ADD)
+        val remove = choice.write(initial.index, emptyList(), null, setOf(id), EpubChoiceAction.REMOVE)
+
+        assertTrue(available.canSelectShownSupplements(visible))
+        assertFalse(selected.canSelectShownSupplements(visible))
+        assertTrue(selected.copy(choice = remove).canSelectShownSupplements(visible))
+        assertFalse(available.copy(choice = add).canSelectShownSupplements(visible))
+        assertFalse(available.canSelectShownSupplements(emptyList()))
+        assertFalse(available.copy(onlySelected = true).canSelectShownSupplements(visible))
+    }
+
     @Test fun fallbackRebuildClearsSelectionFilteringExpansionAndStatistics() {
         val initial = directoryView().select("parent")
         val view = initial.copy(expanded = setOf("parent"), query = "First", onlySelected = true,

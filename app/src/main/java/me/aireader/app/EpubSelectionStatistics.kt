@@ -45,34 +45,47 @@ internal suspend fun EpubSelectionBook.browseStats(
 
 internal suspend fun EpubSelectionBook.resolveOwns(
     state: EpubSelectionState,
-    roots: List<EpubDirectoryIndex.Entry>
+    queries: List<EpubProofQuery>
 ): Map<String, EpubOwnBody> {
     val version = state.version
+    val entries = state.index.entries
     val updated = linkedMapOf<String, EpubOwnBody>()
     val leaves = linkedMapOf<String, EpubTextUnit>()
 
-    suspend fun collect(entry: EpubDirectoryIndex.Entry) {
+    suspend fun collect(root: Int, includeDescendants: Boolean, targets: List<Int>) {
         currentCoroutineContext().ensureActive()
-        val subtree = state.index.subtree(entry)
-        if (subtree.all { it.node.id in state.own || it.node.initialStatus == ChapterStatus.GROUP }) return
+        val entry = entries[root]
+        val rootId = entry.node.id
         val units = try {
-            chapterUnits(entry.node.id, includeDescendants = true)
+            chapterUnits(rootId, includeDescendants)
         } catch (error: EpubException) {
-            if (!error.code.rowFailure().retryable) throw error
+            val failure = error.code.rowFailure()
+            if (!failure.retryable) throw error
+            if (!includeDescendants) {
+                updated[rootId] = EpubOwnBody(null, failure)
+                return
+            }
             // A subtree read failure must not hide readable siblings or descendants.
-            val id = entry.node.id
-            if (id !in state.own) updated[id] = ownBody(id, version)
+            var next = 0
+            if (targets.first() == root) {
+                updated[rootId] = ownBody(rootId, version)
+                next++
+            }
             for (child in entry.node.children) {
-                collect(state.index.entries[state.index.positions.getValue(child.id)])
+                if (next == targets.size) break
+                val childPosition = state.index.positions.getValue(child.id)
+                val start = next
+                while (next < targets.size && targets[next] < entries[childPosition].end) next++
+                if (next != start) collect(childPosition, true, targets.subList(start, next))
             }
             return
         }
         if (units.any { it.id.version != version }) throw EpubException(EpubError.STALE_SELECTION)
         val byChapter = units.associateBy { it.chapterId }
-        for (item in subtree) {
+        for (position in targets) {
             currentCoroutineContext().ensureActive()
+            val item = entries[position]
             val id = item.node.id
-            if (id in state.own) continue
             val unit = byChapter[id]
             if (unit == null || !unit.hasCandidateBody(version)) {
                 updated[id] = unit.withoutBody()
@@ -84,7 +97,7 @@ internal suspend fun EpubSelectionBook.resolveOwns(
         }
     }
 
-    roots.forEach { collect(it) }
+    queries.forEach { collect(it.rootPosition, it.includeDescendants, it.targetPositions) }
     for (batch in leaves.keys.chunked(PendingEpubImport.CHAPTER_BATCH)) {
         currentCoroutineContext().ensureActive()
         val results = countBatch(batch.toSet(), version)

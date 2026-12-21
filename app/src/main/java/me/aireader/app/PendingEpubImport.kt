@@ -131,7 +131,7 @@ internal class PendingEpubImport(
 
     // Each work instance is a request token, including requests for the same set of unit IDs.
     private sealed interface Work {
-        class Choose(val roots: List<EpubDirectoryIndex.Entry>) : Work
+        class Choose(val queries: List<EpubProofQuery>) : Work
         class Count(val selection: EpubUnitSelection) : Work
         class Scan : Work
         class Browse(val keys: List<EpubRowKey>, val discoverOwn: List<String>, val retrying: Boolean = false) : Work
@@ -364,12 +364,12 @@ internal class PendingEpubImport(
 
     private fun advanceChoice(slot: Slot, view: EpubSelectionState, proofFinished: Boolean) {
         val plan = checkNotNull(view.choice)
-        if (plan.proofRoots(view).isNotEmpty()) {
+        if (plan.needsProof(view)) {
             discardCount(slot)
             publish(view.copy(selecting = true))
             val running = slot.running
             val proving = running?.work as? Work.Choose
-            if (!proofFinished && proving != null && !plan.needsProofIn(view, proving.roots)) {
+            if (!proofFinished && proving != null && !plan.needsProofIn(view, proving.queries)) {
                 running?.job?.cancel()
             } else {
                 interruptForSelection(slot)
@@ -490,7 +490,7 @@ internal class PendingEpubImport(
         val book = slot.book ?: return
         if (active !== slot || slot.running != null || refreshIfChanged(slot, book, view)) return
         val work = when {
-            view.choice != null -> Work.Choose(view.choice.proofRoots(view))
+            view.choice != null -> Work.Choose(view.choice.proofQueries(view))
             slot.waitingCount != null -> return
             slot.count != null -> slot.count
             slot.scanRequested -> Work.Scan()
@@ -545,7 +545,7 @@ internal class PendingEpubImport(
     private suspend fun execute(slot: Slot, running: Running, initial: EpubSelectionState, book: EpubSelectionBook) {
         when (val work = running.work) {
             is Work.Choose -> {
-                val facts = withContext(indexing) { book.resolveOwns(initial, work.roots) }
+                val facts = withContext(indexing) { book.resolveOwns(initial, work.queries) }
                 if (current(slot, running, book, initial)) {
                     val latest = checkNotNull(ready)
                     advanceChoice(slot, latest.copy(own = latest.own + facts), proofFinished = true)

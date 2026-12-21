@@ -151,6 +151,58 @@ class EpubSelectionIntegrationTest {
         } finally { pause.finish.complete(Unit); controller.cancel() }
     }
 
+    @Test fun realParentProofKeepsItsOwnTextWithoutCountingExcludedDescendants() = scenario {
+        val path = "../Setup/chapter.xhtml"
+        val toc = link(path, "Parent", link("$path#c", "C") +
+            group("Excluded", link("$path#a1", "A1") + link("$path#a2", "A2")) + link("$path#d", "D"))
+        val file = book(toc, mapOf("chapter.xhtml" to
+            "<p>Intro</p><p id='c'>Content C</p><p id='a1'>Excluded A1</p>" +
+                "<p id='a2'>Excluded A2</p><p id='d'>Content D</p>"))
+        lateinit var pause: PausedUnits
+        val queries = mutableListOf<Pair<String, Boolean>>()
+        val counts = mutableListOf<Set<String>>()
+        val controller = PendingEpubImport(this, {
+            val actual = SelectionBook(EpubParser().openFile(file))
+            object : EpubSelectionBook by actual {
+                override suspend fun chapterUnits(id: String, includeDescendants: Boolean): List<EpubTextUnit> {
+                    queries.add(id to includeDescendants)
+                    pause.hold(id)
+                    return actual.chapterUnits(id, includeDescendants)
+                }
+
+                override suspend fun countChapters(ids: Set<String>): List<EpubResolvedChapter> {
+                    counts.add(ids)
+                    return actual.countChapters(ids)
+                }
+            }
+        }, debounceMillis = 0)
+        controller.open(phase51Source)
+        val parent = controller.awaitReady().index.snapshot.chapters.single()
+        val (c, excluded, d) = parent.children
+        pause = PausedUnits(c.id)
+        try {
+            controller.toggleRow(chapter(c.id))
+            pause.started.await()
+            controller.toggleRow(chapter(parent.id))
+            controller.toggleRow(chapter(excluded.id))
+            pause.finish.complete(Unit)
+
+            val chosen = controller.awaitConfirmed()
+            assertEquals(listOf(c.id to true, parent.id to false, d.id to true), queries)
+            assertEquals(listOf(setOf(c.id), setOf(d.id)), counts)
+            assertEquals(setOf(parent.id, c.id, d.id), chosen.selected.keys())
+            assertEquals(setOf(parent.id, c.id, d.id), chosen.own.keys)
+            val expected = "Intro\n\nContent C\n\nContent D"
+            assertEquals(expected.length.toLong(), chosen.characters())
+
+            var transferred: ConfirmedEpubSelection? = null
+            assertTrue(controller.confirm(chosen.selected) { transferred = it; true })
+            val result = checkNotNull(transferred)
+            try { assertEquals(expected, result.extract().completeText) }
+            finally { result.release() }
+        } finally { pause.finish.complete(Unit); controller.cancel() }
+    }
+
     @Test fun realInvalidChapterCannotReverseAnIndeterminateParentClick() = scenario {
         val toc = group("Parent", link("../Setup/chapter.xhtml#missing", "X") +
             link("../Setup/chapter.xhtml#good", "C"))

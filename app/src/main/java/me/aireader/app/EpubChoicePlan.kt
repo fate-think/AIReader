@@ -9,6 +9,13 @@ internal enum class EpubChoiceAction(internal val code: Byte) {
 
 internal fun EpubCheck.clickAction() = if (this == EpubCheck.ON) EpubChoiceAction.REMOVE else EpubChoiceAction.ADD
 
+/** The parser's query root and the ordered positions that need independent proof. */
+internal data class EpubProofQuery(
+    val rootPosition: Int,
+    val includeDescendants: Boolean,
+    val targetPositions: List<Int>
+)
+
 /**
  * Later clicks overwrite earlier directions only at the positions they cover.
  * One position represents a node's own body. A subtree includes those positions, not its aliases.
@@ -50,28 +57,39 @@ internal class EpubChoicePlan private constructor(
         chapters[position] == EpubChoiceAction.ADD.code &&
             entry.node.initialStatus != ChapterStatus.GROUP && entry.node.id !in view.own
 
-    fun needsProofIn(view: EpubSelectionState, roots: List<EpubDirectoryIndex.Entry>): Boolean =
-        roots.any { root ->
-            val start = view.index.positions.getValue(root.node.id)
-            (start until root.end).any { needsProof(it, view.index.entries[it], view) }
+    fun needsProof(view: EpubSelectionState): Boolean =
+        view.index.entries.indices.any { needsProof(it, view.index.entries[it], view) }
+
+    fun needsProofIn(view: EpubSelectionState, queries: List<EpubProofQuery>): Boolean =
+        queries.any { query ->
+            query.targetPositions.any { needsProof(it, view.index.entries[it], view) }
         }
 
-    fun proofRoots(view: EpubSelectionState): List<EpubDirectoryIndex.Entry> {
+    fun proofQueries(view: EpubSelectionState): List<EpubProofQuery> {
         val entries = view.index.entries
         val missing = IntArray(entries.size + 1)
+        val outsideAdd = IntArray(entries.size + 1)
         for ((i, entry) in entries.withIndex()) {
             missing[i + 1] = missing[i] + if (needsProof(i, entry, view)) 1 else 0
+            outsideAdd[i + 1] = outsideAdd[i] + if (chapters[i] == EpubChoiceAction.ADD.code) 0 else 1
         }
-        // This union is only a proof plan. It cannot change any position's click direction.
         return buildList {
             var i = 0
             while (i < entries.size) {
-                val entry = entries[i]
-                if (chapters[i] == EpubChoiceAction.ADD.code && missing[entry.end] != missing[i]) {
-                    add(entry)
-                    i = entry.end
-                } else {
-                    i++
+                val end = entries[i].end
+                when {
+                    missing[end] == missing[i] -> i = end
+                    outsideAdd[end] == outsideAdd[i] -> {
+                        val targets = (i until end).filter { missing[it + 1] != missing[it] }
+                        add(EpubProofQuery(i, includeDescendants = true, targetPositions = targets))
+                        i = end
+                    }
+                    else -> {
+                        if (missing[i + 1] != missing[i]) {
+                            add(EpubProofQuery(i, includeDescendants = false, targetPositions = listOf(i)))
+                        }
+                        i++
+                    }
                 }
             }
         }

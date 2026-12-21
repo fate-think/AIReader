@@ -90,7 +90,13 @@ class EpubChoiceRecoveryTest {
     @Test fun pendingWholeParentSupportsChildExclusionAndClearDiscardsIt() = scenario {
         for (clear in listOf(false, true)) {
             val pause = PausedUnits("P")
-            val controller = start(tree(extra = true).apply { beforeUnits = pause::hold })
+            val queries = mutableListOf<String>()
+            val controller = start(tree(extra = true).apply {
+                beforeUnits = { id ->
+                    queries.add(id)
+                    pause.hold(id)
+                }
+            })
             try {
                 if (clear) controller.toggleRow(chapter("C"))
                 controller.toggleRow(chapter("P"))
@@ -105,8 +111,88 @@ class EpubChoiceRecoveryTest {
                     controller.toggleRow(chapter("E"))
                 }
                 pause.finish.complete(Unit)
-                assertEquals(setOf(if (clear) "E" else "D"), controller.awaitConfirmed().selected.keys())
+                val chosen = controller.awaitConfirmed()
+                assertEquals(setOf(if (clear) "E" else "D"), chosen.selected.keys())
+                if (!clear) {
+                    assertEquals(listOf("P"), queries)
+                    assertNotNull(chosen.own["C"]?.id)
+                }
             } finally { pause.finish.complete(Unit); controller.cancel() }
+        }
+    }
+
+    @Test fun excludedBranchDoesNotEnterNewProofOrLeafCount() = scenario {
+        val pause = PausedUnits("C")
+        val queries = mutableListOf<String>()
+        val counts = mutableListOf<Set<String>>()
+        val controller = start(treeWithExcludedBranch().apply {
+            beforeUnits = { id ->
+                queries.add(id)
+                pause.hold(id)
+            }
+            beforeChapterCount = { counts.add(it) }
+        })
+        try {
+            controller.toggleRow(chapter("C"))
+            pause.started.await()
+            controller.toggleRow(chapter("P"))
+            assertEquals(EpubCheck.ON, controller.awaitReady().check("A"))
+            controller.toggleRow(chapter("A"))
+            assertEquals(EpubCheck.OFF, controller.awaitReady().check("A"))
+            assertEquals(listOf("C"), queries)
+            assertTrue(counts.isEmpty())
+
+            pause.finish.complete(Unit)
+            val chosen = controller.awaitConfirmed()
+            // No viewport is reported, so every recorded call is selection work.
+            assertEquals(listOf("C", "D"), queries)
+            assertEquals(listOf(setOf("C"), setOf("D")), counts)
+            assertEquals(setOf("C", "D"), chosen.own.keys)
+            assertEquals(setOf("C", "D"), chosen.selected.keys())
+            val total = (chosen.total as EpubTotal.Measured).value
+            assertEquals(chosen.selected, total.request)
+            assertEquals(64L, total.utf16Length)
+            assertTrue(chosen.canConfirm)
+        } finally { pause.finish.complete(Unit); controller.cancel() }
+    }
+
+    @Test fun readdingOneExcludedLeafSchedulesItsProofAfterAnIntersectingProof() = scenario {
+        val first = PausedUnits("C")
+        val second = PausedUnits("D")
+        val queries = mutableListOf<String>()
+        val counts = mutableListOf<Set<String>>()
+        val controller = start(treeWithExcludedBranch().apply {
+            beforeUnits = { id ->
+                queries.add(id)
+                first.hold(id)
+                second.hold(id)
+            }
+            beforeChapterCount = { counts.add(it) }
+        })
+        try {
+            controller.toggleRow(chapter("C"))
+            first.started.await()
+            controller.toggleRow(chapter("P"))
+            controller.toggleRow(chapter("A"))
+            first.finish.complete(Unit)
+            second.started.await()
+            assertEquals(listOf("C", "D"), queries)
+            controller.toggleRow(chapter("A2"))
+            val pending = controller.awaitReady()
+            assertEquals(EpubCheck.ON, pending.check("A2"))
+            assertEquals(EpubCheck.OFF, pending.check("A1"))
+            assertFalse(pending.canConfirm)
+
+            second.finish.complete(Unit)
+            val chosen = controller.awaitConfirmed()
+            assertEquals(listOf("C", "D", "A2"), queries)
+            assertEquals(listOf(setOf("C"), setOf("D"), setOf("A2")), counts)
+            assertEquals(setOf("C", "D", "A2"), chosen.own.keys)
+            assertEquals(setOf("C", "D", "A2"), chosen.selected.keys())
+        } finally {
+            first.finish.complete(Unit)
+            second.finish.complete(Unit)
+            controller.cancel()
         }
     }
 
@@ -324,6 +410,11 @@ class EpubChoiceRecoveryTest {
     private fun tree(pure: Boolean = true, extra: Boolean = false): TestBook =
         TestBook(directoryView(listOf(node("P", "Parent", listOf(node("C"), node("D")), group = pure)) +
             if (extra) listOf(node("E")) else emptyList()))
+
+    private fun treeWithExcludedBranch(): TestBook {
+        val branch = node("A", children = (1..18).map { node("A$it") }, group = true)
+        return TestBook(directoryView(listOf(node("P", children = listOf(node("C"), branch, node("D")), group = true))))
+    }
 }
 
 internal val phase51Source = EpubImportSource("content://phase51/book", "sample.epub", "application/epub+zip")
