@@ -10,6 +10,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -18,6 +22,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
@@ -31,6 +36,18 @@ import me.aireader.app.epub.EpubError
 import me.aireader.app.epub.EpubUnitSelection
 
 private enum class EpubSheetExit { CANCEL, CONFIRM }
+
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun allowEpubSheetTransition(target: SheetValue): Boolean = target != SheetValue.Hidden
+
+// Let the directory consume scrolling first, then keep its vertical remainder inside the sheet.
+internal object EpubSheetScrollBoundary : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
+        Offset(0f, available.y)
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
+        Velocity(0f, available.y)
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -50,14 +67,10 @@ internal fun EpubSelectionSheet(
     var exit by remember { mutableStateOf<EpubSheetExit?>(null) }
     val latestCancel by rememberUpdatedState(onCancel)
     var sheetImeVisible by remember { mutableStateOf(false) }
-    val shouldProtect: () -> Boolean = {
-        val latest = (controller.state.value as? PendingEpubState.Ready)?.selection
-        latest?.protectDismissal == true || sheetImeVisible || ime.getBottom(density) > 0
-    }
-    val latestProtected by rememberUpdatedState(shouldProtect)
-    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { target ->
-        target != SheetValue.Hidden || exit != null || !latestProtected()
-    })
+    val sheet = rememberModalBottomSheetState(
+        skipPartiallyExpanded = true,
+        confirmValueChange = ::allowEpubSheetTransition
+    )
     fun cancel() {
         if (exit != null) return
         exit = EpubSheetExit.CANCEL
@@ -67,26 +80,23 @@ internal fun EpubSelectionSheet(
     }
     ModalBottomSheet(
         sheetState = sheet,
+        dragHandle = null,
         onDismissRequest = dismiss@{
             if (exit != null) return@dismiss
             if (sheetImeVisible || ime.getBottom(density) > 0) {
                 keyboard?.hide()
-                if (!sheet.isVisible) scope.launch { sheet.show() }
+                scope.launch { sheet.expand() }
                 return@dismiss
             }
-            // In Material 3 1.3 the scrim/drag callbacks run after the sheet hides.
-            // Back dispatches the callback even if confirmValueChange vetoed hide().
-            if (!sheet.isVisible && latestProtected()) {
-                scope.launch { sheet.show() }
-            } else {
-                cancel()
-            }
+            // Material 3 1.3.2 dispatches Back here even when the Hidden transition is vetoed.
+            cancel()
         }
     ) {
         val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
         SideEffect { sheetImeVisible = keyboardVisible }
-        BoxWithConstraints(Modifier.fillMaxWidth().navigationBarsPadding().imePadding()
-            .padding(horizontal = 16.dp).testTag("epubSelectionSheet")) {
+        BoxWithConstraints(Modifier.fillMaxWidth().nestedScroll(EpubSheetScrollBoundary)
+            .navigationBarsPadding().imePadding()
+            .padding(start = 16.dp, top = 8.dp, end = 16.dp).testTag("epubSelectionSheet")) {
             val compact = maxHeight < with(LocalDensity.current) { 430.sp.toDp() } || keyboardVisible
             val veryCompact = maxHeight < with(LocalDensity.current) { 240.sp.toDp() }
             val singleToolbar = maxHeight < with(LocalDensity.current) { 175.sp.toDp() }

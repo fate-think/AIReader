@@ -1,6 +1,12 @@
 package me.aireader.app
 
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.SheetValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.unit.Velocity
 import java.util.UUID
+import kotlinx.coroutines.runBlocking
 import me.aireader.app.epub.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -157,12 +163,17 @@ class EpubSelectionStateTest {
         assertEquals(EpubCapacityHint.EXCEEDS_TOTAL, measured(selection, 2_000_001).capacityHint())
     }
 
-    @Test fun implicitDismissalIsProtectedByQuerySelectionOrPendingIntent() {
-        val view = directoryView()
-        assertFalse(view.protectDismissal)
-        assertTrue(view.copy(query = "中文").protectDismissal)
-        assertTrue(view.select("parent").protectDismissal)
-        assertTrue(view.copy(selecting = true).protectDismissal)
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test fun sheetRejectsImplicitDismissalAndKeepsVerticalScrollRemainderInside() = runBlocking {
+        assertFalse(allowEpubSheetTransition(SheetValue.Hidden))
+        assertTrue(allowEpubSheetTransition(SheetValue.Expanded))
+
+        val source = NestedScrollSource.UserInput
+        val available = Offset(12f, 24f)
+        assertEquals(Offset.Zero, EpubSheetScrollBoundary.onPreScroll(available, source))
+        assertEquals(Offset(0f, 24f), EpubSheetScrollBoundary.onPostScroll(Offset.Zero, available, source))
+        assertEquals(Velocity(0f, 240f),
+            EpubSheetScrollBoundary.onPostFling(Velocity.Zero, Velocity(120f, 240f)))
     }
 
     @Test fun detectsEpubHintsWithoutRedirectingKnownTextExtensions() {

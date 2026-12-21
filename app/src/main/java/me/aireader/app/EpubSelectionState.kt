@@ -132,7 +132,6 @@ internal data class EpubSelectionState(
 ) {
     val version get() = index.snapshot.version
     val searchTerm get() = query.trim()
-    val protectDismissal get() = selecting || selected.unitIds.isNotEmpty() || searchTerm.isNotEmpty()
     val canConfirm get() = index.snapshot.validated && !selecting && selected.version == version &&
         selected.unitIds.isNotEmpty() && (total as? EpubTotal.Measured)?.value?.permits(selected) == true
 
