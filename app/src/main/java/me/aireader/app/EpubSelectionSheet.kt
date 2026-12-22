@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -12,16 +13,20 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.style.TextOverflow
@@ -29,6 +34,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
+import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import me.aireader.app.epub.ChapterLength
@@ -51,7 +57,7 @@ internal object EpubSheetScrollBoundary : NestedScrollConnection {
         Velocity(0f, available.y)
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 internal fun EpubSelectionSheet(
     controller: PendingEpubImport,
@@ -80,7 +86,6 @@ internal fun EpubSelectionSheet(
         val focus = LocalFocusManager.current
         val density = LocalDensity.current
         val ime = WindowInsets.ime
-        val keyboardVisible = ime.getBottom(density) > 0
         fun cancel() {
             if (exit != null) return
             exit = EpubSheetExit.CANCEL
@@ -97,9 +102,6 @@ internal fun EpubSelectionSheet(
         BoxWithConstraints(Modifier.fillMaxWidth().nestedScroll(EpubSheetScrollBoundary)
             .navigationBarsPadding().imePadding()
             .padding(start = 16.dp, top = 8.dp, end = 16.dp).testTag("epubSelectionSheet")) {
-            val compact = maxHeight < with(LocalDensity.current) { 430.sp.toDp() } || keyboardVisible
-            val veryCompact = maxHeight < with(LocalDensity.current) { 240.sp.toDp() }
-            val singleToolbar = maxHeight < with(LocalDensity.current) { 175.sp.toDp() }
             when (state) {
                 is PendingEpubState.Loading -> Column(Modifier.fillMaxWidth().padding(bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -125,8 +127,26 @@ internal fun EpubSelectionSheet(
                     }) { Text("重新选择文件") }
                 }
                 is PendingEpubState.Ready -> key(state.selection.version) {
-                    DirectoryContent(state.selection, controller, compact, veryCompact, singleToolbar,
-                        keyboardVisible, ::cancel) { request ->
+                    val bottomSafeArea = maxOf(WindowInsets.systemBars.getBottom(density),
+                        WindowInsets.displayCutout.getBottom(density))
+                    val imeBottom = ime.getBottom(density)
+                    val imeSpace = (imeBottom - bottomSafeArea).coerceAtLeast(0)
+                    val imeStart = (WindowInsets.imeAnimationSource.getBottom(density) - bottomSafeArea).coerceAtLeast(0)
+                    val imeEnd = (WindowInsets.imeAnimationTarget.getBottom(density) - bottomSafeArea).coerceAtLeast(0)
+                    // When an open keyboard changes height, keep the bars collapsed at both endpoints.
+                    val collapsedAt = if (imeStart > 0 && imeEnd > 0) minOf(imeStart, imeEnd)
+                        else maxOf(imeStart, imeEnd, imeSpace)
+                    val veryCompact = maxHeight < with(density) { 240.sp.toDp() }
+                    val singleToolbar = maxHeight < with(density) { 175.sp.toDp() }
+                    // Choose the bars' container using the height available without the keyboard.
+                    val controlsInList = constraints.maxHeight + imeSpace < with(density) { 430.sp.toPx().roundToInt() }
+                    val controlsFraction = when {
+                        veryCompact && imeSpace > 0 -> 0f
+                        collapsedAt == 0 -> 1f
+                        else -> (1f - imeSpace.toFloat() / collapsedAt).coerceIn(0f, 1f)
+                    }
+                    DirectoryContent(state.selection, controller, controlsInList, controlsFraction,
+                        veryCompact, singleToolbar, imeBottom > 0, ::cancel) { request ->
                         if (exit == null) {
                             exit = EpubSheetExit.CONFIRM
                             if (onConfirm(request)) {
@@ -145,12 +165,32 @@ internal fun EpubSelectionSheet(
 }
 
 @Composable
-private fun SheetHeading(title: String, close: () -> Unit) {
+private fun SheetHeading(title: String, close: () -> Unit, enabled: Boolean = true) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
-        TextButton(onClick = close, modifier = Modifier.testTag("closeEpubSelection")) {
+        TextButton(onClick = close, enabled = enabled, modifier = Modifier.testTag("closeEpubSelection")) {
             Text("关闭", maxLines = 1)
         }
+    }
+}
+
+@Composable
+private fun CollapsingEpubBar(heightFraction: Float, content: @Composable (enabled: Boolean) -> Unit) {
+    if (heightFraction == 0f) return
+    val expanded = heightFraction == 1f
+    val modifier = if (expanded) Modifier else Modifier
+        .graphicsLayer {
+            clip = true
+            alpha = heightFraction
+        }
+        .layout { measurable, constraints ->
+            val bar = measurable.measure(constraints)
+            val height = (bar.height * heightFraction).roundToInt().coerceAtLeast(constraints.minHeight)
+            layout(bar.width, height) { bar.placeRelative(0, 0) }
+        }
+        .clearAndSetSemantics { hideFromAccessibility() }
+    Box(modifier) {
+        content(expanded)
     }
 }
 
@@ -158,7 +198,8 @@ private fun SheetHeading(title: String, close: () -> Unit) {
 private fun DirectoryContent(
     state: EpubSelectionState,
     controller: PendingEpubImport,
-    compact: Boolean,
+    controlsInList: Boolean,
+    controlsFraction: Float,
     veryCompact: Boolean,
     singleToolbar: Boolean,
     keyboardVisible: Boolean,
@@ -176,6 +217,7 @@ private fun DirectoryContent(
     }
     val latestKeys by rememberUpdatedState(rowKeys)
     val list = rememberLazyListState()
+    val actionsList = rememberLazyListState()
     val numberFormat = remember { NumberFormat.getIntegerInstance() }
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
@@ -216,18 +258,30 @@ private fun DirectoryContent(
         }
     }
     Column(Modifier.fillMaxWidth().padding(bottom = if (veryCompact) 0.dp else 8.dp)) {
-        if (!compact) SheetHeading("选择章节", cancel)
+        if (!controlsInList) {
+            CollapsingEpubBar(controlsFraction) { enabled -> SheetHeading("选择章节", cancel, enabled) }
+        }
         if (!singleToolbar) searchField(Modifier.fillMaxWidth(), false)
-        if (!compact) EpubActions(state, controller, projection)
+        if (!controlsInList) {
+            CollapsingEpubBar(controlsFraction) { enabled ->
+                EpubActions(state, controller, projection, actionsList, enabled)
+            }
+        }
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f, fill = false).then(listHeight).testTag("epubDirectory"),
             state = list, contentPadding = PaddingValues(vertical = 4.dp)
         ) {
-            if (compact) {
-                item("epub-heading") { SheetHeading("选择章节", cancel) }
-                item("epub-actions") { EpubActions(state, controller, projection) }
-                if (veryCompact) item("epub-total") { EpubTotalText(state, controller, numberFormat) }
+            if (controlsInList) {
+                item("epub-heading") {
+                    CollapsingEpubBar(controlsFraction) { enabled -> SheetHeading("选择章节", cancel, enabled) }
+                }
+                item("epub-actions") {
+                    CollapsingEpubBar(controlsFraction) { enabled ->
+                        EpubActions(state, controller, projection, actionsList, enabled)
+                    }
+                }
             }
+            if (veryCompact) item("epub-total") { EpubTotalText(state, controller, numberFormat) }
             item("epub-metadata") { EpubBookInfo(state, numberFormat) }
             if (state.searchTerm.isNotEmpty() && !state.onlySelected && projection.chapterHits.isNotEmpty()) {
                 item("epub-search-scope") {
@@ -285,32 +339,40 @@ private fun DirectoryContent(
 }
 
 @Composable
-private fun EpubActions(state: EpubSelectionState, controller: PendingEpubImport, projection: EpubDirectoryProjection) {
-    LazyRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+private fun EpubActions(
+    state: EpubSelectionState,
+    controller: PendingEpubImport,
+    projection: EpubDirectoryProjection,
+    listState: LazyListState,
+    enabled: Boolean
+) {
+    LazyRow(Modifier.fillMaxWidth(), state = listState, userScrollEnabled = enabled,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!state.onlySelected) item("select-all") {
             val searching = state.searchTerm.isNotEmpty()
+            val hasChapters = if (searching) projection.chapterHits.isNotEmpty() else state.index.entries.isNotEmpty()
             AssistChip(onClick = controller::selectAll,
-                enabled = if (searching) projection.chapterHits.isNotEmpty() || projection.visibleSupplements.isNotEmpty()
-                    else state.index.entries.isNotEmpty() || projection.visibleSupplements.isNotEmpty(),
+                enabled = enabled && (hasChapters || projection.visibleSupplements.isNotEmpty()),
                 label = { Text(if (searching) "全选搜索结果" else "全选", maxLines = 1) })
         }
         item("clear-selection") {
-            AssistChip(onClick = controller::clearSelection, enabled = state.selected.unitIds.isNotEmpty() || state.selecting,
+            AssistChip(onClick = controller::clearSelection,
+                enabled = enabled && (state.selected.unitIds.isNotEmpty() || state.selecting),
                 label = { Text("清除选择", maxLines = 1) })
         }
         if (!state.onlySelected && state.searchTerm.isEmpty() && state.index.expandable.isNotEmpty()) {
             item("expand") {
-                AssistChip(onClick = controller::toggleAllExpanded, label = {
+                AssistChip(onClick = controller::toggleAllExpanded, enabled = enabled, label = {
                     Text(if (state.expanded.containsAll(state.index.expandable)) "全部折叠" else "全部展开", maxLines = 1)
                 })
             }
         }
         if (!state.retryTargets().isEmpty) item("retry-stats") {
-            AssistChip(onClick = controller::retryVisibleStatistics, enabled = !state.retrying,
+            AssistChip(onClick = controller::retryVisibleStatistics, enabled = enabled && !state.retrying,
                 label = { Text("重试可见统计", maxLines = 1) })
         }
         item("selected-only") {
-            FilterChip(selected = state.onlySelected, onClick = controller::toggleOnlySelected,
+            FilterChip(selected = state.onlySelected, onClick = controller::toggleOnlySelected, enabled = enabled,
                 label = { Text("仅看已选", maxLines = 1) }, modifier = Modifier.testTag("epubSelectedOnly"))
         }
     }
