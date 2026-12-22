@@ -186,12 +186,23 @@ class EpubSelectionStateTest {
         assertFalse(allowEpubSheetTransition(SheetValue.Hidden))
         assertTrue(allowEpubSheetTransition(SheetValue.Expanded))
 
-        val source = NestedScrollSource.UserInput
-        val available = Offset(12f, 24f)
-        assertEquals(Offset.Zero, EpubSheetScrollBoundary.onPreScroll(available, source))
-        assertEquals(Offset(0f, 24f), EpubSheetScrollBoundary.onPostScroll(Offset.Zero, available, source))
-        assertEquals(Velocity(0f, 240f),
-            EpubSheetScrollBoundary.onPostFling(Velocity.Zero, Velocity(120f, 240f)))
+        for (direction in listOf(-1f, 1f)) {
+            val drag = Offset(12f, 100f * direction)
+            val listConsumed = Offset(0f, 30f * direction)
+            val remaining = drag - listConsumed
+            assertEquals(Offset.Zero, EpubSheetScrollBoundary.onPreScroll(drag, NestedScrollSource.UserInput))
+            assertEquals(Offset(0f, remaining.y),
+                EpubSheetScrollBoundary.onPostScroll(listConsumed, remaining, NestedScrollSource.UserInput))
+            assertEquals(Offset(0f, drag.y),
+                EpubSheetScrollBoundary.onPostScroll(Offset.Zero, drag, NestedScrollSource.SideEffect))
+
+            val velocity = Velocity(120f, 240f * direction)
+            assertEquals(Velocity.Zero, EpubSheetScrollBoundary.onPreFling(velocity))
+            assertEquals(Velocity(0f, velocity.y), EpubSheetScrollBoundary.onPostFling(Velocity.Zero, velocity))
+        }
+        assertEquals(Offset.Zero, EpubSheetScrollBoundary.onPostScroll(
+            Offset.Zero, Offset(12f, 0f), NestedScrollSource.UserInput))
+        assertEquals(Velocity.Zero, EpubSheetScrollBoundary.onPostFling(Velocity.Zero, Velocity(120f, 0f)))
     }
 
     @Test fun detectsEpubHintsWithoutRedirectingKnownTextExtensions() {

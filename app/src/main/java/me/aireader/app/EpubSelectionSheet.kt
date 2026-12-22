@@ -2,6 +2,10 @@ package me.aireader.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -17,6 +21,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -34,6 +41,7 @@ import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.text.NumberFormat
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -44,6 +52,7 @@ import me.aireader.app.epub.EpubError
 import me.aireader.app.epub.EpubUnitSelection
 
 private enum class EpubSheetExit { CANCEL, CONFIRM }
+private val EpubSheetHorizontalPadding = 16.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun allowEpubSheetTransition(target: SheetValue): Boolean = target != SheetValue.Hidden
@@ -55,6 +64,19 @@ internal object EpubSheetScrollBoundary : NestedScrollConnection {
 
     override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity =
         Velocity(0f, available.y)
+}
+
+private fun Modifier.keepUnclaimedDirectoryDrag() = pointerInput(Unit) {
+    awaitEachGesture {
+        // LazyColumn appends its scrollable after this modifier, so it sees Main-pass moves first.
+        val down = awaitFirstDown(requireUnconsumed = false)
+        if (down.type != PointerType.Touch) return@awaitEachGesture
+        val start = awaitVerticalTouchSlopOrCancellation(down.id) { change, _ ->
+            val movement = if (change.id == down.id) change.position - down.position else change.positionChange()
+            if (abs(movement.y) > abs(movement.x)) change.consume()
+        } ?: return@awaitEachGesture
+        verticalDrag(start.id) { it.consume() }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -101,9 +123,10 @@ internal fun EpubSelectionSheet(
         }
         BoxWithConstraints(Modifier.fillMaxWidth().nestedScroll(EpubSheetScrollBoundary)
             .navigationBarsPadding().imePadding()
-            .padding(start = 16.dp, top = 8.dp, end = 16.dp).testTag("epubSelectionSheet")) {
+            .padding(top = 8.dp).testTag("epubSelectionSheet")) {
             when (state) {
-                is PendingEpubState.Loading -> Column(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                is PendingEpubState.Loading -> Column(Modifier.fillMaxWidth()
+                    .padding(horizontal = EpubSheetHorizontalPadding).padding(bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SheetHeading("选择章节", ::cancel)
                     Text(when (state.step) {
@@ -115,7 +138,8 @@ internal fun EpubSelectionSheet(
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                     TextButton(onClick = ::cancel) { Text("取消") }
                 }
-                is PendingEpubState.Failed -> Column(Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                is PendingEpubState.Failed -> Column(Modifier.fillMaxWidth()
+                    .padding(horizontal = EpubSheetHorizontalPadding).padding(bottom = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     SheetHeading("选择章节", ::cancel)
                     Text(state.issue.message(), color = MaterialTheme.colorScheme.error)
@@ -175,10 +199,14 @@ private fun SheetHeading(title: String, close: () -> Unit, enabled: Boolean = tr
 }
 
 @Composable
-private fun CollapsingEpubBar(heightFraction: Float, content: @Composable (enabled: Boolean) -> Unit) {
+private fun CollapsingEpubBar(
+    heightFraction: Float,
+    modifier: Modifier = Modifier,
+    content: @Composable (enabled: Boolean) -> Unit
+) {
     if (heightFraction == 0f) return
     val expanded = heightFraction == 1f
-    val modifier = if (expanded) Modifier else Modifier
+    val collapse = if (expanded) Modifier else Modifier
         .graphicsLayer {
             clip = true
             alpha = heightFraction
@@ -189,7 +217,7 @@ private fun CollapsingEpubBar(heightFraction: Float, content: @Composable (enabl
             layout(bar.width, height) { bar.placeRelative(0, 0) }
         }
         .clearAndSetSemantics { hideFromAccessibility() }
-    Box(modifier) {
+    Box(modifier.then(collapse)) {
         content(expanded)
     }
 }
@@ -258,18 +286,22 @@ private fun DirectoryContent(
         }
     }
     Column(Modifier.fillMaxWidth().padding(bottom = if (veryCompact) 0.dp else 8.dp)) {
+        val horizontalPadding = Modifier.padding(horizontal = EpubSheetHorizontalPadding)
         if (!controlsInList) {
-            CollapsingEpubBar(controlsFraction) { enabled -> SheetHeading("选择章节", cancel, enabled) }
+            CollapsingEpubBar(controlsFraction, horizontalPadding) { enabled ->
+                SheetHeading("选择章节", cancel, enabled)
+            }
         }
-        if (!singleToolbar) searchField(Modifier.fillMaxWidth(), false)
+        if (!singleToolbar) searchField(Modifier.fillMaxWidth().then(horizontalPadding), false)
         if (!controlsInList) {
-            CollapsingEpubBar(controlsFraction) { enabled ->
+            CollapsingEpubBar(controlsFraction, horizontalPadding) { enabled ->
                 EpubActions(state, controller, projection, actionsList, enabled)
             }
         }
         LazyColumn(
-            Modifier.fillMaxWidth().weight(1f, fill = false).then(listHeight).testTag("epubDirectory"),
-            state = list, contentPadding = PaddingValues(vertical = 4.dp)
+            Modifier.fillMaxWidth().weight(1f, fill = false).then(listHeight)
+                .keepUnclaimedDirectoryDrag().testTag("epubDirectory"),
+            state = list, contentPadding = PaddingValues(horizontal = EpubSheetHorizontalPadding, vertical = 4.dp)
         ) {
             if (controlsInList) {
                 item("epub-heading") {
@@ -320,11 +352,11 @@ private fun DirectoryContent(
                     resolving = state.choice?.affectsSupplement(item.id) == true)
             }
         }
-        HorizontalDivider()
+        HorizontalDivider(horizontalPadding)
         if (!veryCompact) {
-            EpubTotalText(state, controller, numberFormat)
+            Box(horizontalPadding) { EpubTotalText(state, controller, numberFormat) }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        Row(Modifier.fillMaxWidth().then(horizontalPadding), horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically) {
             if (singleToolbar) searchField(Modifier.weight(2f), true)
             OutlinedButton(onClick = cancel, modifier = Modifier.weight(1f).testTag("cancelEpubSelection")) {
