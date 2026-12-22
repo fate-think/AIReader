@@ -74,6 +74,7 @@ private fun EpubSheetInputRoot(content: @Composable () -> Unit) {
         factory = { context ->
             object : AbstractComposeView(context) {
                 init {
+                    id = R.id.epub_sheet_input_root
                     layoutParams = ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 }

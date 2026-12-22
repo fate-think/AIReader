@@ -1,3 +1,4 @@
 <resources>
     <bool name="enable_epub_selection_debug">false</bool>
+    <item name="epub_sheet_input_root" type="id" />
 </resources>
