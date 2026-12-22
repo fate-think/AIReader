@@ -1,11 +1,9 @@
 package me.aireader.app
 
+import android.view.MotionEvent
+import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.awaitVerticalTouchSlopOrCancellation
-import androidx.compose.foundation.gestures.verticalDrag
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -21,11 +19,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.AbstractComposeView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -40,8 +37,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import java.text.NumberFormat
-import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -66,17 +63,35 @@ internal object EpubSheetScrollBoundary : NestedScrollConnection {
         Velocity(0f, available.y)
 }
 
-private fun Modifier.keepUnclaimedDirectoryDrag() = pointerInput(Unit) {
-    awaitEachGesture {
-        // LazyColumn appends its scrollable after this modifier, so it sees Main-pass moves first.
-        val down = awaitFirstDown(requireUnconsumed = false)
-        if (down.type != PointerType.Touch) return@awaitEachGesture
-        val start = awaitVerticalTouchSlopOrCancellation(down.id) { change, _ ->
-            val movement = if (change.id == down.id) change.position - down.position else change.positionChange()
-            if (abs(movement.y) > abs(movement.x)) change.consume()
-        } ?: return@awaitEachGesture
-        verticalDrag(start.id) { it.consume() }
-    }
+// Material 3 1.3.2 settles even a zero-velocity post-fling. During that animation its
+// draggable can take the next DOWN before the list reaches touch slop. Keep all scrollables
+// in one child Compose root, without a nested-scroll bridge back to the sheet.
+@Composable
+private fun EpubSheetInputRoot(content: @Composable () -> Unit) {
+    val currentContent = rememberUpdatedState(content)
+    AndroidView(
+        modifier = Modifier.fillMaxWidth().testTag("epubSelectionSheet"),
+        factory = { context ->
+            object : AbstractComposeView(context) {
+                init {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+
+                @Composable
+                override fun Content() = currentContent.value()
+
+                override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                    val handled = super.dispatchTouchEvent(event)
+                    if (handled && event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        // AndroidView will deliver subsequent moves in Initial, before the sheet's Main pass.
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    return handled
+                }
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -100,89 +115,99 @@ internal fun EpubSelectionSheet(
         dragHandle = null,
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
         onDismissRequest = {},
-        contentWindowInsets = {
-            BottomSheetDefaults.windowInsets.union(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-        }
+        // Keep the safe-area padding inside the input root so no strip of the surface can drag.
+        contentWindowInsets = { WindowInsets(0) }
     ) {
-        val keyboard = LocalSoftwareKeyboardController.current
-        val focus = LocalFocusManager.current
-        val density = LocalDensity.current
+        // Read insets from the dialog, before AndroidView adjusts them to the child's bounds.
+        // ModalBottomSheet already applies imePadding outside its surface.
         val ime = WindowInsets.ime
-        fun cancel() {
-            if (exit != null) return
-            exit = EpubSheetExit.CANCEL
-            focus.clearFocus()
-            keyboard?.hide()
-            latestCancel()
-        }
-        // Handle Back in the dialog before Material can animate towards Hidden.
-        BackHandler {
-            if (exit == null) {
-                if (ime.getBottom(density) > 0) keyboard?.hide() else cancel()
+        val imeSource = WindowInsets.imeAnimationSource
+        val imeTarget = WindowInsets.imeAnimationTarget
+        val bottomInsets = WindowInsets.systemBars.union(WindowInsets.displayCutout)
+        val safeInsets = BottomSheetDefaults.windowInsets
+            .union(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+            .union(WindowInsets.navigationBars)
+        EpubSheetInputRoot {
+            val keyboard = LocalSoftwareKeyboardController.current
+            val focus = LocalFocusManager.current
+            val density = LocalDensity.current
+            fun cancel() {
+                if (exit != null) return
+                exit = EpubSheetExit.CANCEL
+                focus.clearFocus()
+                keyboard?.hide()
+                latestCancel()
             }
-        }
-        BoxWithConstraints(Modifier.fillMaxWidth().nestedScroll(EpubSheetScrollBoundary)
-            .navigationBarsPadding().imePadding()
-            .padding(top = 8.dp).testTag("epubSelectionSheet")) {
-            when (state) {
-                is PendingEpubState.Loading -> Column(Modifier.fillMaxWidth()
-                    .padding(horizontal = EpubSheetHorizontalPadding).padding(bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SheetHeading("选择章节", ::cancel)
-                    Text(when (state.step) {
-                        EpubLoadingStep.OPENING -> "正在打开电子书…"
-                        EpubLoadingStep.VALIDATING -> "正在检查目录…"
-                        EpubLoadingStep.LOADING_CHAPTERS -> "正在加载章节…"
-                    }, style = MaterialTheme.typography.bodyMedium)
-                    state.source.displayName?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-                    LinearProgressIndicator(Modifier.fillMaxWidth())
-                    TextButton(onClick = ::cancel) { Text("取消") }
+            // Handle Back in the dialog before Material can animate towards Hidden.
+            BackHandler {
+                if (exit == null) {
+                    if (ime.getBottom(density) > 0) keyboard?.hide() else cancel()
                 }
-                is PendingEpubState.Failed -> Column(Modifier.fillMaxWidth()
-                    .padding(horizontal = EpubSheetHorizontalPadding).padding(bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SheetHeading("选择章节", ::cancel)
-                    Text(state.issue.message(), color = MaterialTheme.colorScheme.error)
-                    Button(onClick = {
-                        if (exit == null) {
-                            exit = EpubSheetExit.CANCEL
-                            onChooseAgain()
-                        }
-                    }) { Text("重新选择文件") }
-                }
-                is PendingEpubState.Ready -> key(state.selection.version) {
-                    val bottomSafeArea = maxOf(WindowInsets.systemBars.getBottom(density),
-                        WindowInsets.displayCutout.getBottom(density))
-                    val imeBottom = ime.getBottom(density)
-                    val imeSpace = (imeBottom - bottomSafeArea).coerceAtLeast(0)
-                    val imeStart = (WindowInsets.imeAnimationSource.getBottom(density) - bottomSafeArea).coerceAtLeast(0)
-                    val imeEnd = (WindowInsets.imeAnimationTarget.getBottom(density) - bottomSafeArea).coerceAtLeast(0)
-                    // When an open keyboard changes height, keep the bars collapsed at both endpoints.
-                    val collapsedAt = if (imeStart > 0 && imeEnd > 0) minOf(imeStart, imeEnd)
-                        else maxOf(imeStart, imeEnd, imeSpace)
-                    val veryCompact = maxHeight < with(density) { 240.sp.toDp() }
-                    val singleToolbar = maxHeight < with(density) { 175.sp.toDp() }
-                    // Choose the bars' container using the height available without the keyboard.
-                    val controlsInList = constraints.maxHeight + imeSpace < with(density) { 430.sp.toPx().roundToInt() }
-                    val controlsFraction = when {
-                        veryCompact && imeSpace > 0 -> 0f
-                        collapsedAt == 0 -> 1f
-                        else -> (1f - imeSpace.toFloat() / collapsedAt).coerceIn(0f, 1f)
+            }
+            // Include blank padding in hit testing, just as Material Surface does.
+            BoxWithConstraints(Modifier.fillMaxWidth().pointerInput(Unit) {}
+                .nestedScroll(EpubSheetScrollBoundary)
+                .consumeWindowInsets(ime).windowInsetsPadding(safeInsets)
+                .padding(top = 8.dp)) {
+                when (state) {
+                    is PendingEpubState.Loading -> Column(Modifier.fillMaxWidth()
+                        .padding(horizontal = EpubSheetHorizontalPadding).padding(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SheetHeading("选择章节", ::cancel)
+                        Text(when (state.step) {
+                            EpubLoadingStep.OPENING -> "正在打开电子书…"
+                            EpubLoadingStep.VALIDATING -> "正在检查目录…"
+                            EpubLoadingStep.LOADING_CHAPTERS -> "正在加载章节…"
+                        }, style = MaterialTheme.typography.bodyMedium)
+                        state.source.displayName?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        TextButton(onClick = ::cancel) { Text("取消") }
                     }
-                    DirectoryContent(state.selection, controller, controlsInList, controlsFraction,
-                        veryCompact, singleToolbar, imeBottom > 0, ::cancel) { request ->
-                        if (exit == null) {
-                            exit = EpubSheetExit.CONFIRM
-                            if (onConfirm(request)) {
-                                focus.clearFocus()
-                                keyboard?.hide()
-                            } else {
-                                exit = null
+                    is PendingEpubState.Failed -> Column(Modifier.fillMaxWidth()
+                        .padding(horizontal = EpubSheetHorizontalPadding).padding(bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        SheetHeading("选择章节", ::cancel)
+                        Text(state.issue.message(), color = MaterialTheme.colorScheme.error)
+                        Button(onClick = {
+                            if (exit == null) {
+                                exit = EpubSheetExit.CANCEL
+                                onChooseAgain()
+                            }
+                        }) { Text("重新选择文件") }
+                    }
+                    is PendingEpubState.Ready -> key(state.selection.version) {
+                        val bottomSafeArea = bottomInsets.getBottom(density)
+                        val imeBottom = ime.getBottom(density)
+                        val imeSpace = (imeBottom - bottomSafeArea).coerceAtLeast(0)
+                        val imeStart = (imeSource.getBottom(density) - bottomSafeArea).coerceAtLeast(0)
+                        val imeEnd = (imeTarget.getBottom(density) - bottomSafeArea).coerceAtLeast(0)
+                        // When an open keyboard changes height, keep the bars collapsed at both endpoints.
+                        val collapsedAt = if (imeStart > 0 && imeEnd > 0) minOf(imeStart, imeEnd)
+                            else maxOf(imeStart, imeEnd, imeSpace)
+                        val veryCompact = maxHeight < with(density) { 240.sp.toDp() }
+                        val singleToolbar = maxHeight < with(density) { 175.sp.toDp() }
+                        // Choose the bars' container using the height available without the keyboard.
+                        val controlsInList = constraints.maxHeight + imeSpace < with(density) { 430.sp.toPx().roundToInt() }
+                        val controlsFraction = when {
+                            veryCompact && imeSpace > 0 -> 0f
+                            collapsedAt == 0 -> 1f
+                            else -> (1f - imeSpace.toFloat() / collapsedAt).coerceIn(0f, 1f)
+                        }
+                        DirectoryContent(state.selection, controller, controlsInList, controlsFraction,
+                            veryCompact, singleToolbar, ime, ::cancel) { request ->
+                            if (exit == null) {
+                                exit = EpubSheetExit.CONFIRM
+                                if (onConfirm(request)) {
+                                    focus.clearFocus()
+                                    keyboard?.hide()
+                                } else {
+                                    exit = null
+                                }
                             }
                         }
                     }
+                    PendingEpubState.Idle -> Unit
                 }
-                PendingEpubState.Idle -> Unit
             }
         }
     }
@@ -230,7 +255,7 @@ private fun DirectoryContent(
     controlsFraction: Float,
     veryCompact: Boolean,
     singleToolbar: Boolean,
-    keyboardVisible: Boolean,
+    ime: WindowInsets,
     cancel: () -> Unit,
     confirm: (EpubUnitSelection) -> Unit
 ) {
@@ -249,14 +274,15 @@ private fun DirectoryContent(
     val numberFormat = remember { NumberFormat.getIntegerInstance() }
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
-    val ime = WindowInsets.ime
     var unfilteredHeight by remember(configuration.screenWidthDp, configuration.orientation, density) {
         mutableIntStateOf(0)
     }
     // Keep the resting list height when filtering would make the expanded sheet shorter.
     val listHeight = when {
         state.searchTerm.isNotEmpty() -> Modifier.heightIn(min = with(density) { unfilteredHeight.toDp() })
-        !keyboardVisible -> Modifier.onSizeChanged { if (ime.getBottom(density) == 0) unfilteredHeight = it.height }
+        ime.getBottom(density) == 0 -> Modifier.onSizeChanged {
+            if (ime.getBottom(density) == 0) unfilteredHeight = it.height
+        }
         else -> Modifier
     }
     LaunchedEffect(list, state.version) {
@@ -300,7 +326,7 @@ private fun DirectoryContent(
         }
         LazyColumn(
             Modifier.fillMaxWidth().weight(1f, fill = false).then(listHeight)
-                .keepUnclaimedDirectoryDrag().testTag("epubDirectory"),
+                .testTag("epubDirectory"),
             state = list, contentPadding = PaddingValues(horizontal = EpubSheetHorizontalPadding, vertical = 4.dp)
         ) {
             if (controlsInList) {
