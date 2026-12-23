@@ -23,6 +23,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.aireader.app.epub.AndroidEpubSource
+import me.aireader.app.epub.EpubError
+import me.aireader.app.epub.EpubException
 import me.aireader.app.epub.EpubUnitSelection
 import okhttp3.Call
 
@@ -111,7 +113,12 @@ private data class HtmlCacheEntry(
     val html: String
 )
 
-class ReaderViewModel(application: Application) : AndroidViewModel(application) {
+class ReaderViewModel internal constructor(
+    application: Application,
+    openEpubBook: (suspend (EpubImportSource) -> EpubSelectionBook)?
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, null)
+
     private val context = application.applicationContext
     private val preprocessSettings = PreprocessSettingsStore(context.dataStore)
     private val htmlSettings = HtmlSettingsStore(context.dataStore)
@@ -139,9 +146,11 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private val documentReader = SafDocumentReader(context.contentResolver)
     private val epubSource = AndroidEpubSource(context)
     internal val epubImport = PendingEpubImport(viewModelScope, openBook = { source ->
-        SelectionBook(epubSource.open(Uri.parse(source.uri)))
+        openEpubBook?.invoke(source) ?: SelectionBook(epubSource.open(Uri.parse(source.uri)))
     })
-    private val documentImportNoticeChannel = Channel<Int>(Channel.CONFLATED)
+    private var committedEpub: CommittedEpubSource? = null
+    private var markdownRevision = Any()
+    private val documentImportNoticeChannel = Channel<DocumentImportNotice>(Channel.CONFLATED)
     internal val documentImportNotices = documentImportNoticeChannel.receiveAsFlow()
     private var followupOrigin: ReadingFollowupOrigin? = null
     @Volatile private var readingCall: Call? = null
@@ -154,7 +163,18 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     private var pendingHtmlExport: String? = null
     private var cachedHtml: HtmlCacheEntry? = null
 
-    init { viewModelScope.launch { load() } }
+    init {
+        viewModelScope.launch { load() }
+        viewModelScope.launch {
+            epubImport.state.collect { selection ->
+                val pending = _state.value.documentImport as? DocumentImportState.EpubPending
+                if (pending?.transaction?.session != null && selection is PendingEpubState.Failed &&
+                    epubImport.state.value === selection) {
+                    failEpubSession(pending.transaction)
+                }
+            }
+        }
+    }
 
     private suspend fun load() {
         try {
@@ -312,10 +332,12 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun clearArticle(expected: ArticleDocument) {
-        if (expected.segmented) changeDocument(expected, ArticleDocument.plain())
-        else if (_state.value.document === expected) {
-            _state.value = _state.value.copy(document = ArticleDocument.plain())
-        }
+        if (_state.value.document !== expected || expected.segmented && !canCommitDocumentImport(expected)) return
+        cancelDocumentImport()
+        val old = committedEpub
+        committedEpub = null
+        _state.value = _state.value.copy(document = ArticleDocument.plain())
+        old?.let { epubImport.release(it.session) }
     }
 
     fun followupSource(): ReadingFollowupOrigin? = followupOrigin?.takeIf {
@@ -370,6 +392,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         val current = _state.value
         if (readingJob?.isActive == true || current.result == text) return
         cachedHtml = null
+        markdownRevision = Any()
         _state.value = current.withEditedMarkdown(text)
     }
 
@@ -404,6 +427,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         accumulatedThinking = StringBuilder()
         cachedHtml = null
         cancelDocumentImport()
+        markdownRevision = Any()
         _state.value = _state.value.withMarkdownGenerationStarted()
         readingJob = viewModelScope.launch {
             var lastUpdate = 0L
@@ -507,13 +531,15 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         accumulatedThinking = StringBuilder()
         cachedHtml = null
         followupOrigin = null
+        markdownRevision = Any()
         _state.value = _state.value.withClearedMarkdown()
     }
 
     internal fun beginDocumentSelection(): Boolean {
         val current = _state.value
         if (current.documentImport.busy || current.readingActive || readingJob?.isActive == true) return false
-        _state.value = current.copy(documentImport = DocumentImportState.Selecting(current.document))
+        _state.value = current.copy(documentImport = DocumentImportState.Selecting(
+            DocumentImportTarget(current.document, markdownRevision)))
         return true
     }
 
@@ -523,13 +549,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile = documentReader::read) =
-        completeDocumentSelection(uri, read, inspectEpub = false)
-
-    internal fun completeDebugDocumentSelection(uri: Uri?) =
-        completeDocumentSelection(uri, documentReader::read, inspectEpub = true)
-
-    private fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentFile, inspectEpub: Boolean) {
+    internal fun completeDocumentSelection(uri: Uri?, read: suspend (Uri) -> DocumentCandidate = documentReader::readImport) {
         val selection = _state.value.documentImport
         if (selection === DocumentImportState.DiscardPickerResult) {
             updateDocumentImport(DocumentImportState.Idle)
@@ -540,25 +560,25 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             updateDocumentImport(DocumentImportState.Idle)
             return
         }
-        val target = DocumentImportTarget(selection.expected)
+        val target = selection.target
         loadDocument(target) {
-            if (inspectEpub) {
-                documentReader.epubCandidate(uri)?.let { return@loadDocument DocumentImportState.EpubPending(it) }
-            }
-            val file = read(uri)
-            try {
-                nextDocumentStep(target, decodeDocument(file, null))
-            } catch (failure: DocumentImportException) {
-                if (failure.issue != DocumentImportIssue.ENCODING) throw failure
-                DocumentImportState.ChoosingEncoding(target, file, null, failure.issue)
+            when (val candidate = read(uri)) {
+                is EpubImportSource -> DocumentImportState.EpubPending(EpubImportTransaction(target, candidate))
+                is DocumentFile -> try {
+                    nextDocumentStep(target, decodeDocument(candidate, null))
+                } catch (failure: DocumentImportException) {
+                    if (failure.issue != DocumentImportIssue.ENCODING) throw failure
+                    DocumentImportState.ChoosingEncoding(target, candidate, null, failure.issue)
+                }
             }
         }
     }
 
     internal fun beginDocumentReread(expected: ArticleDocument, read: suspend (Uri) -> DocumentFile = documentReader::read) {
         val source = expected.documentSource ?: return
+        if (source.format == DocumentFormat.EPUB) return
         if (_state.value.documentImport.busy || !canCommitDocumentImport(expected)) return
-        val target = DocumentImportTarget(expected, reread = true)
+        val target = DocumentImportTarget(expected, markdownRevision, reread = true)
         loadDocument(target) {
             val file = read(Uri.parse(source.uri))
             DocumentImportState.ChoosingEncoding(target, file, source.encoding)
@@ -569,7 +589,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
                                        previewEncoding: TextEncoding) {
         if (_state.value.documentImport !== choice) return
         val target = choice.target
-        if (!canCommitDocumentImport(target.expected)) {
+        if (!canCommitDocumentImport(target)) {
             updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
             return
         }
@@ -605,8 +625,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         if (prepared.text.length > DocumentCapacity.SUGGEST_SPLIT) {
             DocumentImportState.LongDocument(target, prepared)
         } else {
-            DocumentImportState.Confirming(target.expected,
-                ArticleDocument.plain(prepared.text, prepared.source), target.reread)
+            DocumentImportState.Confirming(target, ArticleDocument.plain(prepared.text, prepared.source))
         }
 
     private fun loadDocument(target: DocumentImportTarget, prepare: suspend () -> DocumentImportState) {
@@ -616,13 +635,13 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             try {
                 val next = prepare()
                 if (_state.value.documentImport !== loading) return@launch
-                if (!canCommitDocumentImport(target.expected)) {
+                if (!canCommitDocumentImport(target)) {
                     updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
                 } else if (next is DocumentImportState.Confirming) {
                     offerDocumentReplacement(target, next.replacement)
                 } else {
                     updateDocumentImport(next)
-                    if (next is DocumentImportState.EpubPending) epubImport.open(next.source)
+                    if (next is DocumentImportState.EpubPending) epubImport.open(next.transaction.source)
                 }
             } catch (cancelled: CancellationException) {
                 if (_state.value.documentImport === loading) updateDocumentImport(DocumentImportState.Idle)
@@ -658,59 +677,231 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun importSplitDocument(pending: DocumentImportState.LongDocument, split: ArticleSplitResult) {
-        if (_state.value.documentImport !== pending || !pending.splitting ||
-            split.totalLength != pending.prepared.text.length || DocumentCapacity.oversizedPart(split) != null) return
-        offerDocumentReplacement(pending.target, ArticleDocument.fromSplit(split, pending.prepared.source))
+        if (_state.value.documentImport !== pending || !pending.splitting || pending.validating) return
+        val transaction = pending.epub
+        if (transaction == null) {
+            if (split.totalLength != pending.prepared.text.length || DocumentCapacity.oversizedPart(split) != null) return
+            offerDocumentReplacement(pending.target, ArticleDocument.fromSplit(split, pending.prepared.source))
+            return
+        }
+        val settings = checkNotNull(pending.settings)
+        if (settings.preview !== split) return
+        val validation = pending.splitStep(validating = true)
+        updateDocumentImport(validation)
+        runEpubOperation {
+            val valid = withContext(Dispatchers.Default) {
+                split.matchesImportedText(pending.prepared.text) { ensureActive() }
+            }
+            if (_state.value.documentImport !== validation) return@runEpubOperation
+            if (!valid) {
+                settings.preview = null
+                settings.error = R.string.split_failed
+                updateDocumentImport(pending.splitStep())
+            } else {
+                offerDocumentReplacement(pending.target, ArticleDocument.fromSplit(split, pending.prepared.source),
+                    transaction, pending)
+            }
+        }
     }
 
-    private fun offerDocumentReplacement(target: DocumentImportTarget, replacement: ArticleDocument) {
+    private fun offerDocumentReplacement(target: DocumentImportTarget, replacement: ArticleDocument,
+                                         epub: EpubImportTransaction? = null,
+                                         returnToSplit: DocumentImportState.LongDocument? = null) {
         val expected = target.expected
-        val hasEditsToReplace = if (target.reread) expected.documentSource?.edited == true
-            else expected.current.isNotEmpty()
-        if (!canCommitDocumentImport(expected)) {
+        val replacesArticle = expected.segmented || when {
+            target.reread -> expected.documentSource?.edited == true
+            epub != null -> expected.totalLength > 0 || expected.documentSource?.edited == true
+            else -> expected.current.isNotEmpty()
+        }
+        val current = _state.value
+        val replacesMarkdown = current.result.isNotEmpty() || current.thinking.isNotEmpty() || current.completedReport
+        if (!canCommitDocumentImport(target)) {
+            cancelDocumentImport()
             updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
-        } else if (expected.segmented || hasEditsToReplace) {
-            updateDocumentImport(DocumentImportState.Confirming(expected, replacement, target.reread))
+        } else if (epub != null && !epub.isCurrent()) {
+            failEpubSession(epub)
+        } else if (replacesArticle || epub != null && replacesMarkdown) {
+            updateDocumentImport(DocumentImportState.Confirming(target, replacement, epub, returnToSplit, replacesMarkdown))
         } else {
-            commitDocumentImport(expected, replacement)
+            commitDocumentImport(target, replacement, epub)
         }
     }
 
     internal fun confirmDocumentImport(confirmation: DocumentImportState.Confirming) {
         if (_state.value.documentImport === confirmation) {
-            commitDocumentImport(confirmation.expected, confirmation.replacement)
+            commitDocumentImport(confirmation.target, confirmation.replacement, confirmation.epub)
+        }
+    }
+
+    internal fun dismissDocumentReplacement(confirmation: DocumentImportState.Confirming) {
+        if (_state.value.documentImport !== confirmation) return
+        val transaction = confirmation.epub
+        when {
+            transaction == null -> cancelDocumentImport()
+            confirmation.returnToSplit != null -> updateDocumentImport(confirmation.returnToSplit.splitStep())
+            else -> returnToEpubSelection(transaction)
+        }
+    }
+
+    internal fun dismissImportedSplit(pending: DocumentImportState.LongDocument) {
+        if (_state.value.documentImport !== pending) return
+        val transaction = pending.epub
+        when {
+            transaction == null -> cancelDocumentImport()
+            pending.validating -> {
+                updateDocumentImport(pending.splitStep())
+                documentImportJob?.cancel()
+            }
+            else -> returnToEpubSelection(transaction)
         }
     }
 
     internal fun cancelDocumentImport() {
-        val next = when (_state.value.documentImport) {
+        val current = _state.value.documentImport
+        val next = when (current) {
             DocumentImportState.Idle, DocumentImportState.DiscardPickerResult -> return
             // OpenDocument returns no request token. Consume its reply before opening another picker.
             is DocumentImportState.Selecting -> DocumentImportState.DiscardPickerResult
             else -> DocumentImportState.Idle
         }
-        if (_state.value.documentImport is DocumentImportState.EpubPending) epubImport.cancel()
         updateDocumentImport(next)
         documentImportJob?.cancel()
         documentImportJob = null
-    }
-
-    internal fun cancelEpubImport(pending: DocumentImportState.EpubPending) {
-        if (_state.value.documentImport === pending) cancelDocumentImport()
-    }
-
-    internal fun confirmEpubSelection(pending: DocumentImportState.EpubPending, selection: EpubUnitSelection,
-                                      receive: ((ConfirmedEpubSelection) -> Boolean)?): Boolean {
-        if (_state.value.documentImport !== pending) return false
-        val accepted = epubImport.confirm(selection, receive)
-        if (_state.value.documentImport === pending && epubImport.state.value == PendingEpubState.Idle) {
-            updateDocumentImport(DocumentImportState.Idle)
+        val epub = when (current) {
+            is DocumentImportState.EpubPending -> current.transaction
+            is DocumentImportState.EpubExtracting -> current.transaction
+            is DocumentImportState.LongDocument -> current.epub
+            is DocumentImportState.Confirming -> current.epub
+            else -> null
         }
-        return accepted
+        if (epub != null) {
+            epubImport.cancel()
+            if (epub.previous == null) epub.session?.let { epubImport.release(it) }
+        }
     }
 
-    internal fun finishDebugEpubSelection(result: ConfirmedEpubSelection) {
-        viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) { result.release() }
+    internal fun beginEpubReselection(expected: ArticleDocument) {
+        val source = expected.documentSource ?: return
+        val committed = committedEpub ?: return
+        if (_state.value.documentImport.busy || !canCommitDocumentImport(expected) ||
+            !source.epubAvailable || source.epubVersion != committed.snapshot.version) return
+        val transaction = EpubImportTransaction(DocumentImportTarget(expected, markdownRevision), committed.source, committed)
+        returnToEpubSelection(transaction)
+    }
+
+    private fun returnToEpubSelection(transaction: EpubImportTransaction, issue: DocumentImportIssue? = null) {
+        val session = checkNotNull(transaction.session)
+        val snapshot = checkNotNull(transaction.snapshot ?: transaction.previous?.snapshot)
+        if (!session.isCurrent(snapshot.version)) {
+            failEpubSession(transaction)
+            return
+        }
+        updateDocumentImport(DocumentImportState.EpubPending(transaction))
+        epubImport.resume(transaction.source, session, snapshot.copy(importIssue = issue))
+    }
+
+    internal fun cancelEpubImport(pending: DocumentImportState.EpubPending): Boolean {
+        if (_state.value.documentImport !== pending) return false
+        cancelDocumentImport()
+        return true
+    }
+
+    internal fun confirmEpubSelection(pending: DocumentImportState.EpubPending, selection: EpubUnitSelection): Boolean {
+        if (_state.value.documentImport !== pending) return false
+        val transaction = pending.transaction
+        if (!canCommitDocumentImport(transaction.target)) {
+            cancelDocumentImport()
+            updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+            return false
+        }
+        var result: ConfirmedEpubSelection? = null
+        val accepted = epubImport.confirm(selection) {
+            if (!transaction.canAccept(it)) false else {
+                result = it
+                true
+            }
+        }
+        if (!accepted) {
+            if (_state.value.documentImport === pending && epubImport.state.value == PendingEpubState.Idle) {
+                failEpubSession(transaction)
+            }
+            return false
+        }
+        val confirmed = checkNotNull(result)
+        if (!transaction.accept(confirmed)) {
+            epubImport.release(confirmed)
+            failEpubSession(transaction)
+            return false
+        }
+        val operation = DocumentImportState.EpubExtracting(transaction)
+        updateDocumentImport(operation)
+        runEpubOperation {
+            try {
+                val extraction = confirmed.extract()
+                val prepared = withContext(Dispatchers.Default) { transaction.prepared(confirmed, extraction) }
+                if (_state.value.documentImport !== operation) return@runEpubOperation
+                when {
+                    !transaction.isCurrent() -> failEpubSession(transaction)
+                    !canCommitDocumentImport(transaction.target) -> {
+                        cancelDocumentImport()
+                        updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
+                    }
+                    DocumentCapacity.fitsEditor(prepared.text.length.toLong()) ->
+                        offerDocumentReplacement(transaction.target, ArticleDocument.plain(prepared.text, prepared.source), transaction)
+                    else -> updateDocumentImport(DocumentImportState.LongDocument(transaction.target, prepared,
+                        splitting = true, epub = transaction, settings = SplitSettings(SplitMode.TARGET_LENGTH)))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (_state.value.documentImport !== operation) return@runEpubOperation
+                val fatal = failure is EpubException && failure.code in setOf(EpubError.CLOSED, EpubError.STALE_SELECTION)
+                if (fatal || !transaction.isCurrent()) failEpubSession(transaction)
+                else returnToEpubSelection(transaction, (failure as? DocumentImportException)?.issue ?: DocumentImportIssue.EPUB_EXTRACT)
+            } finally {
+                confirmed.release()
+            }
+        }
+        return true
+    }
+
+    internal fun cancelEpubExtraction(operation: DocumentImportState.EpubExtracting) {
+        if (_state.value.documentImport !== operation || operation.cancelling) return
+        val extracting = documentImportJob
+        val waiting = DocumentImportState.EpubExtracting(operation.transaction, cancelling = true)
+        updateDocumentImport(waiting)
+        extracting?.cancel()
+        runEpubOperation {
+            extracting?.join()
+            if (_state.value.documentImport === waiting) returnToEpubSelection(operation.transaction)
+        }
+    }
+
+    private fun runEpubOperation(action: suspend () -> Unit) {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try { action() }
+            finally {
+                if (documentImportJob === coroutineContext[Job]) documentImportJob = null
+            }
+        }
+        documentImportJob = job
+        job.start()
+    }
+
+    private fun failEpubSession(transaction: EpubImportTransaction) {
+        cancelDocumentImport()
+        val previous = transaction.previous
+        if (previous != null && committedEpub === previous) {
+            committedEpub = null
+            epubImport.release(previous.session)
+            val current = _state.value
+            val source = current.document.documentSource
+            if (source != null && source.epubVersion == previous.snapshot.version) {
+                _state.value = current.copy(document = current.document.withDocumentSource(source.copy(epubAvailable = false)))
+                return
+            }
+        }
+        updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.EPUB_STALE))
     }
 
     private fun canCommitDocumentImport(expected: ArticleDocument): Boolean {
@@ -718,13 +909,22 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         return current.document === expected && !current.readingActive && readingJob?.isActive != true
     }
 
-    private fun commitDocumentImport(expected: ArticleDocument, replacement: ArticleDocument) {
-        if (!canCommitDocumentImport(expected)) {
+    private fun canCommitDocumentImport(target: DocumentImportTarget) =
+        canCommitDocumentImport(target.expected) && markdownRevision === target.markdownRevision
+
+    private fun commitDocumentImport(target: DocumentImportTarget, replacement: ArticleDocument,
+                                     epub: EpubImportTransaction? = null) {
+        if (!canCommitDocumentImport(target)) {
+            cancelDocumentImport()
             updateDocumentImport(DocumentImportState.Failed(DocumentImportIssue.CHANGED))
             return
         }
-        replaceReadingWorkspace(replacement)
-        documentImportNoticeChannel.trySend(replacement.parts.size)
+        if (epub != null && (!epub.isCurrent() || epub.previous != null && epub.previous !== committedEpub)) {
+            failEpubSession(epub)
+            return
+        }
+        replaceReadingWorkspace(replacement, epub?.committed())
+        documentImportNoticeChannel.trySend(DocumentImportNotice(replacement.parts.size, epub != null, epub?.previous != null))
     }
 
     private fun updateDocumentImport(importState: DocumentImportState) {
@@ -741,7 +941,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
         return true
     }
 
-    private fun replaceReadingWorkspace(document: ArticleDocument) {
+    private fun replaceReadingWorkspace(document: ArticleDocument, epub: CommittedEpubSource? = null) {
+        val old = committedEpub
+        committedEpub = epub
+        markdownRevision = Any()
         requestGeneration.invalidate()
         readingCall?.cancel()
         readingJob?.cancel()
@@ -760,6 +963,7 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
             DocumentImportState.Idle
         }
         _state.value = current.withClearedMarkdown().copy(document = document, documentImport = picker)
+        if (old != null && old.session !== epub?.session) epubImport.release(old.session)
     }
 
     fun prepareMarkdownExport(): Boolean {
@@ -1017,7 +1221,10 @@ class ReaderViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        cancelDocumentImport()
         epubImport.cancel()
+        committedEpub?.let { epubImport.release(it.session) }
+        committedEpub = null
         readingCall?.cancel()
         testCall?.cancel()
         super.onCleared()

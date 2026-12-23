@@ -16,7 +16,20 @@ internal class SafDocumentReader(private val resolver: ContentResolver) {
     private data class Metadata(val name: String?, val mimeType: String?, val size: Long?)
 
     suspend fun read(uri: Uri): DocumentFile = access(uri) { signal, checkCancelled ->
-        val (name, mimeType, size) = metadata(uri, signal)
+        readText(uri, metadata(uri, signal), signal, checkCancelled)
+    }
+
+    suspend fun readImport(uri: Uri): DocumentCandidate = access(uri) { signal, checkCancelled ->
+        val details = metadata(uri, signal)
+        if (EpubImportSource.matches(details.name, details.mimeType)) {
+            EpubImportSource(uri.toString(), details.name, details.mimeType, details.size)
+        } else {
+            readText(uri, details, signal, checkCancelled)
+        }
+    }
+
+    private fun readText(uri: Uri, details: Metadata, signal: CancellationSignal, checkCancelled: () -> Unit): DocumentFile {
+        val (name, mimeType, size) = details
         val format = TextDocumentReader.format(name, mimeType)
         TextDocumentReader.checkSize(size)
         val file = resolver.openAssetFileDescriptor(uri, "r", signal)
@@ -24,12 +37,7 @@ internal class SafDocumentReader(private val resolver: ContentResolver) {
         val bytes = file.use { asset ->
             asset.createInputStream().use { input -> TextDocumentReader.read(input, size, checkCancelled) }
         }
-        DocumentFile(DocumentSource(name, format, uri.toString(), mimeType, bytes.size.toLong()), bytes)
-    }
-
-    suspend fun epubCandidate(uri: Uri): EpubImportSource? = access(uri) { signal, _ ->
-        val (name, mimeType) = metadata(uri, signal)
-        if (EpubImportSource.matches(name, mimeType)) EpubImportSource(uri.toString(), name, mimeType) else null
+        return DocumentFile(DocumentSource(name, format, uri.toString(), mimeType, bytes.size.toLong()), bytes)
     }
 
     private fun metadata(uri: Uri, signal: CancellationSignal): Metadata {

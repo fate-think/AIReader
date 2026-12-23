@@ -109,6 +109,13 @@ internal sealed interface EpubTotal {
 
 internal enum class EpubSelectionNotice { SOME_UNAVAILABLE, SELECTION_FAILED, SELECTION_CHANGED }
 
+internal data class EpubScrollPosition(
+    val directoryIndex: Int = 0,
+    val directoryOffset: Int = 0,
+    val actionsIndex: Int = 0,
+    val actionsOffset: Int = 0
+)
+
 internal data class EpubSelectionState(
     val index: EpubDirectoryIndex,
     val metadata: EpubMetadata,
@@ -128,12 +135,28 @@ internal data class EpubSelectionState(
     val statisticsInProgress: Set<EpubRowKey> = emptySet(),
     val supplements: EpubSupplements = EpubSupplements.Idle,
     val total: EpubTotal = EpubTotal.Empty,
-    val notice: EpubSelectionNotice? = null
+    val notice: EpubSelectionNotice? = null,
+    val committed: EpubUnitSelection? = null,
+    val scroll: EpubScrollPosition = EpubScrollPosition(),
+    val importIssue: DocumentImportIssue? = null,
+    val presentation: Any = Any()
 ) {
     val version get() = index.snapshot.version
     val searchTerm get() = query.trim()
     val canConfirm get() = index.snapshot.validated && !selecting && selected.version == version &&
-        selected.unitIds.isNotEmpty() && (total as? EpubTotal.Measured)?.value?.permits(selected) == true
+        !matchesCommitted && selected.unitIds.isNotEmpty() &&
+        (total as? EpubTotal.Measured)?.value?.permits(selected) == true
+    val matchesCommitted get() = !selecting && selected == committed
+
+    fun forReturn() = copy(
+        visible = emptyList(), statisticsInProgress = emptySet(), retrying = false,
+        supplements = if (supplements == EpubSupplements.Scanning) EpubSupplements.Idle else supplements,
+        notice = null, importIssue = null
+    )
+
+    fun forReselection() = forReturn().copy(
+        query = "", onlySelected = false, scroll = EpubScrollPosition(), committed = selected
+    )
 
     fun projection() = EpubDirectoryProjection(this)
 
