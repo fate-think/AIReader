@@ -3,6 +3,7 @@ package me.aireader.app
 import android.content.Intent
 import android.content.ClipboardManager
 import android.content.ContextWrapper
+import android.content.pm.ApplicationInfo
 import android.Manifest
 import android.os.Build
 import android.os.Bundle
@@ -298,9 +299,11 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         override fun createIntent(context: android.content.Context, input: Array<String>): Intent =
             super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
     } }
+    val epubDebugEnabled = (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0 &&
+        activity.resources.getBoolean(R.bool.enable_epub_selection_debug)
     val documentPicker = rememberLauncherForActivityResult(openDocument) { uri ->
         if (!readerVisible()) model.cancelDocumentImport()
-        model.completeDocumentSelection(uri)
+        if (epubDebugEnabled) model.completeDebugDocumentSelection(uri) else model.completeDocumentSelection(uri)
     }
     LaunchedEffect(isReadingPage) {
         if (!isReadingPage) model.cancelDocumentImport()
@@ -314,7 +317,9 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     fun launchDocumentPicker() {
         if (!model.beginDocumentSelection()) return
         try {
-            documentPicker.launch(arrayOf("text/*", "application/octet-stream"))
+            val textTypes = arrayOf("text/*", "application/octet-stream")
+            documentPicker.launch(if (epubDebugEnabled) textTypes + arrayOf("application/epub+zip", "application/zip")
+                else textTypes)
         } catch (_: android.content.ActivityNotFoundException) {
             model.failDocumentSelection()
         } catch (_: SecurityException) {
@@ -732,6 +737,23 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 modifier = nestedModifier)
             else -> Unit
         }
+    }
+    val pendingEpub = state.documentImport as? DocumentImportState.EpubPending
+    if (epubDebugEnabled && isReadingPage && pendingEpub != null) key(pendingEpub) {
+        val epubState by model.epubImport.state.collectAsStateWithLifecycle()
+        EpubSelectionSheet(model.epubImport, epubState,
+            onCancel = { model.cancelEpubImport(pendingEpub) },
+            onChooseAgain = {
+                model.cancelEpubImport(pendingEpub)
+                launchDocumentPicker()
+            },
+            onConfirm = { selection ->
+                model.confirmEpubSelection(pendingEpub, selection) { result ->
+                    model.finishDebugEpubSelection(result)
+                    showCapsuleNotice("已确认 ${result.selection.unitIds.size} 项 EPUB 正文")
+                    true
+                }
+            })
     }
     if (state.modes.isNotEmpty() && state.storageError != null) {
         AlertDialog(onDismissRequest = model::clearStorageError,
