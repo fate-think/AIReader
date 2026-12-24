@@ -54,7 +54,7 @@ class EpubDocumentImportTest {
     }
 
     @Test fun finalSplitMustRespectCapacityAndReconstructEveryUtf16UnitInOrder() {
-        val original = ("第一段。\n\n第二段😀\r\n").repeat(6000)
+        val original = "唯一开头。\n\n" + ("第一段。\n\n第二段😀\r\n").repeat(6000)
         val split = ArticleSplitter.split(original, SplitMode.TARGET_LENGTH, 10_000)
         assertTrue(split.matchesImportedText(original) {})
         assertEquals(0, ArticleDocument.fromSplit(split, null).index)

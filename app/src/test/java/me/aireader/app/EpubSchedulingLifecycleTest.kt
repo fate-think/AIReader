@@ -12,6 +12,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.yield
 import me.aireader.app.epub.*
@@ -277,12 +278,16 @@ class EpubSchedulingLifecycleTest {
             pause.started.await()
             controller.open(phase51Source.copy(uri = "content://phase51/new"))
             assertEquals(fresh.directorySnapshot.version, controller.awaitReady().version)
-            old.closed.await()
-            pause.finish.complete(Unit)
+            assertEquals(0, old.closes.get())
+
             controller.toggleRow(chapter("other"))
             val chosen = controller.awaitConfirmed()
             assertEquals(fresh.directorySnapshot.version, chosen.version)
             assertEquals(setOf("other"), chosen.selected.keys())
+
+            pause.finish.complete(Unit)
+            old.closed.await()
+            assertEquals(chosen.selected, controller.awaitReady().selected)
             assertEquals(1, old.closes.get())
             assertEquals(0, fresh.closes.get())
         } finally { pause.finish.complete(Unit); controller.cancel() }
@@ -345,11 +350,14 @@ class EpubSchedulingLifecycleTest {
             controller.open(phase51Source)
             validation.await()
             owner.cancel()
-            book.closed.await() // No business cancel was called.
+            controller.state.first { it == PendingEpubState.Idle }
+            assertEquals(0, book.closes.get())
+
+            returnValidation.complete(Unit)
+            book.closed.await() // Scope cancellation alone releases the book after validation returns.
+            owner.join()
             assertEquals(PendingEpubState.Idle, controller.state.value)
             controller.cancel()
-            returnValidation.complete(Unit)
-            owner.join()
             assertEquals(1, book.closes.get())
         } finally {
             returnValidation.complete(Unit)
