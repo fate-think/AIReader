@@ -157,6 +157,7 @@ internal fun EpubSelectionSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SheetHeading("选择章节", ::cancel)
                         Text(when (state.step) {
+                            EpubLoadingStep.WAITING_FOR_PERMIT -> stringResource(R.string.epub_waiting_for_resources)
                             EpubLoadingStep.OPENING -> "正在打开电子书…"
                             EpubLoadingStep.VALIDATING -> "正在检查目录…"
                             EpubLoadingStep.LOADING_CHAPTERS -> "正在加载章节…"

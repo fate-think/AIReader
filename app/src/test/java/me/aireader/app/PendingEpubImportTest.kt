@@ -144,9 +144,12 @@ class PendingEpubImportTest {
         assertEquals(0, book.closes.get())
         assertEquals(selectable.selected, controller.awaitReady().selected)
         var accepted: ConfirmedEpubSelection? = null
-        assertTrue(controller.confirm(selectable.selected) { accepted = it; transfers++; true })
-        assertEquals(1, transfers)
-        checkNotNull(accepted).release()
+        try {
+            assertTrue(controller.confirm(selectable.selected) { accepted = it; transfers++; true })
+            assertEquals(1, transfers)
+        } finally {
+            accepted?.release()
+        }
         assertEquals(1, book.closes.get())
     }
 

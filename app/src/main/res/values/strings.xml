@@ -400,6 +400,7 @@
     <string name="epub_edited">EPUB · 已编辑</string>
     <string name="epub_source_stale">EPUB 来源已失效，请重新导入文件。</string>
     <string name="epub_same_selection">与当前导入章节一致</string>
+    <string name="epub_waiting_for_resources">正在等待 EPUB 资源释放</string>
     <string name="epub_extracting">正在提取 EPUB 正文</string>
     <string name="epub_cancelling_extract">正在取消提取</string>
     <string name="epub_empty">所选章节没有可导入的正文。</string>

@@ -400,6 +400,7 @@
     <string name="epub_edited">EPUB · Edited</string>
     <string name="epub_source_stale">This EPUB source has expired. Import the file again.</string>
     <string name="epub_same_selection">Matches the imported chapters</string>
+    <string name="epub_waiting_for_resources">Waiting for EPUB resources to become available</string>
     <string name="epub_extracting">Extracting EPUB text</string>
     <string name="epub_cancelling_extract">Cancelling extraction</string>
     <string name="epub_empty">The selected chapters have no text to import.</string>

@@ -399,6 +399,7 @@
     <string name="epub_edited">EPUB · 已編輯</string>
     <string name="epub_source_stale">EPUB 來源已失效，請重新匯入檔案。</string>
     <string name="epub_same_selection">與目前匯入章節一致</string>
+    <string name="epub_waiting_for_resources">正在等待 EPUB 資源釋放</string>
     <string name="epub_extracting">正在擷取 EPUB 正文</string>
     <string name="epub_cancelling_extract">正在取消擷取</string>
     <string name="epub_empty">所選章節沒有可匯入的正文。</string>

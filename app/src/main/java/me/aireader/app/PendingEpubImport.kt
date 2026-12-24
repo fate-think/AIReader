@@ -179,7 +179,7 @@ internal class EpubImportSession(
     }
 }
 
-internal enum class EpubLoadingStep { OPENING, VALIDATING, LOADING_CHAPTERS }
+internal enum class EpubLoadingStep { WAITING_FOR_PERMIT, OPENING, VALIDATING, LOADING_CHAPTERS }
 
 internal sealed interface PendingEpubState {
     data object Idle : PendingEpubState
@@ -225,20 +225,25 @@ internal class PendingEpubImport(
 
     private class Running(val work: Work, val job: Job)
 
-    // A formal source, an incoming book and one draining operation can coexist.
-    private val openPermits = Semaphore(3)
     private var active: Slot? = null
     private val ready get() = (mutable.value as? PendingEpubState.Ready)?.selection
 
     fun open(source: EpubImportSource) {
         cancel()
         val slot = Slot(source, ownsSession = true)
-        if (!activate(slot, PendingEpubState.Loading(source, EpubLoadingStep.OPENING))) return
+        if (!activate(slot)) return
         launchLoading(slot) {
-            openPermits.acquire()
+            if (!openPermits.tryAcquire()) {
+                mutable.value = PendingEpubState.Loading(source, EpubLoadingStep.WAITING_FOR_PERMIT)
+                currentCoroutineContext().ensureActive()
+                openPermits.acquire()
+            }
             var permitTransferred = false
             var unclaimed: EpubSelectionBook? = null
             try {
+                currentCoroutineContext().ensureActive()
+                if (active !== slot) return@launchLoading
+                mutable.value = PendingEpubState.Loading(source, EpubLoadingStep.OPENING)
                 // Register the resource inside IO so prompt cancellation can't discard it.
                 withContext(io) { unclaimed = openBook(source) }
                 currentCoroutineContext().ensureActive()
@@ -269,7 +274,7 @@ internal class PendingEpubImport(
         }
     }
 
-    private fun activate(slot: Slot, loading: PendingEpubState.Loading): Boolean {
+    private fun activate(slot: Slot, loading: PendingEpubState.Loading? = null): Boolean {
         active = slot
         slot.lifetime = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
@@ -279,7 +284,7 @@ internal class PendingEpubImport(
                 if (active === slot) cancel()
             }
         }
-        if (active === slot) mutable.value = loading
+        if (active === slot && loading != null) mutable.value = loading
         return active === slot
     }
 
@@ -801,6 +806,8 @@ internal class PendingEpubImport(
     }
 
     companion object {
+        // Shared across workspaces, including books still opening or closing.
+        private val openPermits = Semaphore(3)
         private const val VISIBLE_LIMIT = 24
         private const val EAGER_SUBTREE_LIMIT = 32
         private const val STATISTICS_LIMIT = 512
