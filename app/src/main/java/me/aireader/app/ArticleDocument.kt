@@ -52,6 +52,9 @@ class ArticleDocument private constructor(
         return fromSplit(result, documentSource)
     }
 
+    internal fun withDocumentSource(source: DocumentSource): ArticleDocument =
+        ArticleDocument(parts, index, totalLength, session, editorKey, currentHasContent, nonBlankParts, source)
+
     // Reserve space for the merged UTF-16 text, editor layout and intermediate
     // buffers. This is a heap guard, not a device-independent TextField capacity.
     fun restore(availableHeapBytes: Long): ArticleDocument {

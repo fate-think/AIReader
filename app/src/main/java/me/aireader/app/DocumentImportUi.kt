@@ -53,7 +53,8 @@ internal fun ArticleImportHeader(length: Int, canImport: Boolean, status: Docume
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun ArticleDocumentSourceBar(source: DocumentSource, encodingEnabled: Boolean = false,
+internal fun ArticleDocumentSourceBar(source: DocumentSource, actionsEnabled: Boolean = false,
+                                      onReselect: () -> Unit = {},
                                       onEncoding: () -> Unit = {}) {
     Surface(modifier = Modifier.fillMaxWidth().testTag("articleDocumentSource"),
         shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
@@ -61,16 +62,26 @@ internal fun ArticleDocumentSourceBar(source: DocumentSource, encodingEnabled: B
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(source.displayName ?: stringResource(R.string.document_import_untitled),
                     modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text(source.format.label, style = MaterialTheme.typography.labelMedium)
+                val format = if (source.format == DocumentFormat.EPUB && source.edited)
+                    stringResource(R.string.epub_edited) else source.format.label
+                Text(format, style = MaterialTheme.typography.labelMedium)
             }
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            if (source.format == DocumentFormat.EPUB) {
+                TextButton(onClick = onReselect, enabled = actionsEnabled && source.epubAvailable,
+                    modifier = Modifier.testTag("reselectEpubChapters")) {
+                    Text(stringResource(R.string.epub_reselect))
+                }
+                if (!source.epubAvailable) {
+                    Text(stringResource(R.string.epub_source_stale), style = MaterialTheme.typography.bodySmall)
+                }
+            } else FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 val status = when {
                     source.edited -> R.string.document_import_edited
                     source.format == DocumentFormat.MARKDOWN -> R.string.document_import_markdown_preserved
                     else -> R.string.document_import_status
                 }
                 Text(stringResource(status), style = MaterialTheme.typography.bodySmall)
-                TextButton(onClick = onEncoding, enabled = encodingEnabled, modifier = Modifier.testTag("documentEncoding")) {
+                TextButton(onClick = onEncoding, enabled = actionsEnabled, modifier = Modifier.testTag("documentEncoding")) {
                     Text(stringResource(R.string.document_import_encoding, source.encoding.label),
                         style = MaterialTheme.typography.bodySmall)
                 }
@@ -79,7 +90,7 @@ internal fun ArticleDocumentSourceBar(source: DocumentSource, encodingEnabled: B
     }
 }
 
-private val DocumentImportIssue.message: Int get() = when (this) {
+internal val DocumentImportIssue.message: Int get() = when (this) {
     DocumentImportIssue.UNSUPPORTED -> R.string.document_import_unsupported
     DocumentImportIssue.EMPTY -> R.string.document_import_empty
     DocumentImportIssue.ENCODING -> R.string.doc_encoding_error
@@ -89,8 +100,23 @@ private val DocumentImportIssue.message: Int get() = when (this) {
     DocumentImportIssue.ACCESS -> R.string.document_import_access
     DocumentImportIssue.READ -> R.string.document_import_read_failed
     DocumentImportIssue.CHANGED -> R.string.document_import_changed
+    DocumentImportIssue.EPUB_EMPTY -> R.string.epub_empty
+    DocumentImportIssue.EPUB_INCOMPLETE -> R.string.epub_incomplete
+    DocumentImportIssue.EPUB_MISMATCH -> R.string.epub_mismatch
+    DocumentImportIssue.EPUB_EXTRACT -> R.string.epub_extract_failed
+    DocumentImportIssue.EPUB_TOO_LARGE -> R.string.epub_too_large
+    DocumentImportIssue.EPUB_STALE -> R.string.epub_source_stale
 }
 
+@Composable
+internal fun DocumentImportProgress(title: Int, onCancel: (() -> Unit)?) {
+    AlertDialog(onDismissRequest = { onCancel?.invoke() },
+        title = { Text(stringResource(title)) },
+        text = { LinearProgressIndicator(Modifier.fillMaxWidth()) },
+        confirmButton = {
+            if (onCancel != null) TextButton(onClick = onCancel) { UiText("取消") }
+        })
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

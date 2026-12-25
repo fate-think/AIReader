@@ -1,5 +1,6 @@
 package me.aireader.app
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.semantics.Role
@@ -35,6 +36,44 @@ private val SplitIssue.label: Int get() = when (this) {
     SplitIssue.TOO_LARGE -> R.string.split_too_large
 }
 
+internal class SplitSettings(initialMode: SplitMode) {
+    var mode by mutableStateOf(initialMode)
+        private set
+    private var count by mutableStateOf("2")
+    private var target by mutableStateOf("10000")
+    val input get() = if (mode == SplitMode.COUNT) count else target
+    var preview by mutableStateOf<ArticleSplitResult?>(null)
+    var error by mutableStateOf<Int?>(null)
+    var cancelled by mutableStateOf(false)
+        private set
+    var revision by mutableStateOf(Any())
+        private set
+
+    fun select(mode: SplitMode) {
+        if (this.mode == mode) return
+        this.mode = mode
+        recalculate()
+    }
+
+    fun update(value: String) {
+        if (value == input || value.length > 10 || value.any { it !in '0'..'9' }) return
+        if (mode == SplitMode.COUNT) count = value else target = value
+        recalculate()
+    }
+
+    fun recalculate() {
+        revision = Any()
+        preview = null
+        error = null
+        cancelled = false
+    }
+
+    fun cancelCalculation() {
+        recalculate()
+        cancelled = true
+    }
+}
+
 @Composable
 internal fun ArticleSplitSheet(document: ArticleDocument, dismiss: () -> Unit, confirm: (ArticleSplitResult) -> Unit) {
     SplitSettingsSheet(document, document.totalLength, readText = document::fullText,
@@ -43,31 +82,25 @@ internal fun ArticleSplitSheet(document: ArticleDocument, dismiss: () -> Unit, c
 
 @Composable
 internal fun ImportedDocumentSplitSheet(prepared: PreparedDocument, dismiss: () -> Unit,
+                                       settings: SplitSettings? = null,
                                        confirm: (ArticleSplitResult) -> Unit) {
     SplitSettingsSheet(prepared, prepared.text.length.toLong(), readText = { prepared.text },
         importedName = prepared.source.displayName ?: stringResource(R.string.document_import_untitled),
-        dismiss = dismiss, confirm = confirm)
+        retainedSettings = settings, dismiss = dismiss, confirm = confirm)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SplitSettingsSheet(source: Any, length: Long, readText: () -> String,
-                               importedName: String? = null, dismiss: () -> Unit,
+                               importedName: String? = null, retainedSettings: SplitSettings? = null, dismiss: () -> Unit,
                                confirm: (ArticleSplitResult) -> Unit) {
-    var mode by remember(source) { mutableStateOf(if (importedName == null) SplitMode.COUNT else SplitMode.TARGET_LENGTH) }
-    var count by remember { mutableStateOf("2") }
-    var target by remember { mutableStateOf("10000") }
-    val previewMode = mode
-    val input = if (mode == SplitMode.COUNT) count else target
-    fun update(value: String) {
-        if (value.length <= 10 && value.all { it in '0'..'9' }) {
-            if (mode == SplitMode.COUNT) count = value else target = value
-        }
+    val settings = retainedSettings ?: remember(source) {
+        SplitSettings(if (importedName == null) SplitMode.COUNT else SplitMode.TARGET_LENGTH)
     }
-
-    // Each parameter set owns a fresh result slot, including during debounce.
-    var preview by remember(source, mode, input) { mutableStateOf<ArticleSplitResult?>(null) }
-    var errorLabel by remember(source, mode, input) { mutableStateOf<Int?>(null) }
+    val mode = settings.mode
+    val input = settings.input
+    val revision = settings.revision
+    val preview = settings.preview
     var full by remember(source) { mutableStateOf<String?>(null) }
     var mergeError by remember(source) { mutableStateOf<Int?>(null) }
     LaunchedEffect(source) {
@@ -79,22 +112,37 @@ private fun SplitSettingsSheet(source: Any, length: Long, readText: () -> String
         catch (error: ArticleSplitException) { mergeError = error.issue.label }
         catch (_: Exception) { mergeError = R.string.split_failed }
     }
-    LaunchedEffect(source, full, mode, input) {
+    LaunchedEffect(source, full, revision) {
+        if (settings.cancelled || settings.preview != null || settings.error != null) return@LaunchedEffect
         val value = input.toIntOrNull()
-        if (value == null || value <= 0) { errorLabel = R.string.split_invalid_number; return@LaunchedEffect }
+        if (value == null || value <= 0) {
+            if (settings.revision === revision) settings.error = R.string.split_invalid_number
+            return@LaunchedEffect
+        }
         val text = full ?: return@LaunchedEffect
         delay(180)
         try {
-            preview = withContext(Dispatchers.Default) {
-                ArticleSplitter.split(text, previewMode, value) { ensureActive() }
+            val result = withContext(Dispatchers.Default) {
+                ArticleSplitter.split(text, mode, value) { ensureActive() }
             }
+            if (settings.revision === revision) settings.preview = result
         } catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: ArticleSplitException) { errorLabel = error.issue.label }
-        catch (_: Exception) { errorLabel = R.string.split_failed }
+        catch (error: ArticleSplitException) {
+            if (settings.revision === revision) settings.error = error.issue.label
+        }
+        catch (_: Exception) {
+            if (settings.revision === revision) settings.error = R.string.split_failed
+        }
     }
     val oversized = remember(preview) { preview?.let(DocumentCapacity::oversizedPart) }
     val height = LocalConfiguration.current.screenHeightDp.dp
-    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    val calculating = preview == null && mergeError == null && settings.error == null && !settings.cancelled
+    fun back() {
+        if (retainedSettings != null && calculating) settings.cancelCalculation() else dismiss()
+    }
+    ModalBottomSheet(onDismissRequest = dismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        properties = ModalBottomSheetProperties(shouldDismissOnBackPress = retainedSettings == null)) {
+        if (retainedSettings != null) BackHandler { back() }
         Column(Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = 16.dp)) {
             Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -104,7 +152,7 @@ private fun SplitSettingsSheet(source: Any, length: Long, readText: () -> String
                 Text(stringResource(R.string.split_total, length))
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     SplitMode.entries.forEachIndexed { index, item ->
-                        SegmentedButton(selected = mode == item, onClick = { mode = item },
+                        SegmentedButton(selected = mode == item, onClick = { settings.select(item) },
                             shape = SegmentedButtonDefaults.itemShape(index, SplitMode.entries.size)) {
                             Text(stringResource(if (item == SplitMode.COUNT) R.string.split_by_count else R.string.split_by_length))
                         }
@@ -114,29 +162,32 @@ private fun SplitSettingsSheet(source: Any, length: Long, readText: () -> String
                     val number = input.toIntOrNull()
                     if (mode == SplitMode.COUNT) TextButton(
                         enabled = number != null && number > 2,
-                        onClick = { number?.let { update((it - 1).toString()) } }) { Text("−") }
-                    OutlinedTextField(value = input, onValueChange = ::update, singleLine = true,
+                        onClick = { number?.let { settings.update((it - 1).toString()) } }) { Text("−") }
+                    OutlinedTextField(value = input, onValueChange = settings::update, singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         label = { Text(stringResource(if (mode == SplitMode.COUNT) R.string.split_count else R.string.split_length)) },
                         modifier = Modifier.weight(1f).testTag("articleSplitParameter"))
                     if (mode == SplitMode.COUNT) TextButton(
                         enabled = (number ?: 1) < ArticleSplitter.MAX_PARTS,
-                        onClick = { update(((number ?: 1) + 1).coerceAtLeast(2).toString()) }) { Text("+") }
+                        onClick = { settings.update(((number ?: 1) + 1).coerceAtLeast(2).toString()) }) { Text("+") }
                 }
                 val options = if (mode == SplitMode.COUNT) listOf(2, 3, 4, 5, 10) else listOf(5000, 10000, 15000, 20000)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(options) { n ->
-                        FilterChip(selected = n.toString() == input, onClick = { update(n.toString()) },
+                        FilterChip(selected = n.toString() == input, onClick = { settings.update(n.toString()) },
                             label = { Text(n.toString()) })
                     }
                 }
                 Text(stringResource(R.string.split_note), style = MaterialTheme.typography.bodySmall)
-                val problem = mergeError ?: errorLabel
+                val problem = mergeError ?: settings.error
                 val result = preview
                 when {
                     problem != null -> Text(if (problem == R.string.split_limit) stringResource(problem, ArticleSplitter.MAX_PARTS)
                         else stringResource(problem),
                         color = MaterialTheme.colorScheme.error)
+                    settings.cancelled -> TextButton(onClick = settings::recalculate) {
+                        Text(stringResource(R.string.epub_retry_split))
+                    }
                     result == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
                     else -> {
                         Text(stringResource(R.string.split_preview, result.parts.size), style = MaterialTheme.typography.titleMedium)
@@ -153,10 +204,14 @@ private fun SplitSettingsSheet(source: Any, length: Long, readText: () -> String
             }
             Button(enabled = preview != null && oversized == null, modifier = Modifier.fillMaxWidth().testTag("confirmArticleSplit"),
                 onClick = {
-                    val currentInput = if (mode == SplitMode.COUNT) count else target
-                    if (currentInput == input && mode == previewMode && oversized == null)
+                    if (settings.revision === revision && settings.preview === preview && oversized == null)
                         preview?.let(confirm)
                 }) { Text(stringResource(if (importedName == null) R.string.split_confirm else R.string.doc_large_confirm)) }
+            if (retainedSettings != null) {
+                TextButton(onClick = ::back, modifier = Modifier.fillMaxWidth()) {
+                    if (calculating) Text(stringResource(R.string.epub_cancel_split_calculation)) else UiText("取消")
+                }
+            }
         }
     }
 }

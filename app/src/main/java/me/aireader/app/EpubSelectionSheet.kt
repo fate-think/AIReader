@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
@@ -156,6 +157,7 @@ internal fun EpubSelectionSheet(
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         SheetHeading("选择章节", ::cancel)
                         Text(when (state.step) {
+                            EpubLoadingStep.WAITING_FOR_PERMIT -> stringResource(R.string.epub_waiting_for_resources)
                             EpubLoadingStep.OPENING -> "正在打开电子书…"
                             EpubLoadingStep.VALIDATING -> "正在检查目录…"
                             EpubLoadingStep.LOADING_CHAPTERS -> "正在加载章节…"
@@ -270,8 +272,8 @@ private fun DirectoryContent(
             .associateBy { it.stableKey(state.version) }
     }
     val latestKeys by rememberUpdatedState(rowKeys)
-    val list = rememberLazyListState()
-    val actionsList = rememberLazyListState()
+    val list = rememberLazyListState(state.scroll.directoryIndex, state.scroll.directoryOffset)
+    val actionsList = rememberLazyListState(state.scroll.actionsIndex, state.scroll.actionsOffset)
     val numberFormat = remember { NumberFormat.getIntegerInstance() }
     val density = LocalDensity.current
     val configuration = LocalConfiguration.current
@@ -286,12 +288,12 @@ private fun DirectoryContent(
         }
         else -> Modifier
     }
-    LaunchedEffect(list, state.version) {
+    LaunchedEffect(list, state.version, state.presentation) {
         snapshotFlow {
             list.layoutInfo.visibleItemsInfo.mapNotNull { (it.key as? String)?.let(latestKeys::get) }
         }.collectLatest {
             delay(65)
-            controller.setVisible(state.version, it)
+            controller.setVisible(state.version, it, state.presentation)
         }
     }
 
@@ -389,7 +391,12 @@ private fun DirectoryContent(
             OutlinedButton(onClick = cancel, modifier = Modifier.weight(1f).testTag("cancelEpubSelection")) {
                 Text("取消", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Button(onClick = { confirm(state.selected) }, enabled = state.canConfirm,
+            Button(onClick = {
+                controller.savePosition(state.presentation, EpubScrollPosition(
+                    list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset,
+                    actionsList.firstVisibleItemIndex, actionsList.firstVisibleItemScrollOffset))
+                confirm(state.selected)
+            }, enabled = state.canConfirm,
                 modifier = Modifier.weight(1f).testTag("confirmEpubSelection")) {
                 Text("确认选择", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
@@ -541,6 +548,9 @@ private fun EpubTotalText(state: EpubSelectionState, controller: PendingEpubImpo
             null -> null
         }
         if (capacityLabel != null && !state.selecting) SecondaryText(capacityLabel)
+        if (state.matchesCommitted) SecondaryText(stringResource(R.string.epub_same_selection))
+        state.importIssue?.let { Text(stringResource(it.message), color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall) }
         when (state.notice) {
             EpubSelectionNotice.SOME_UNAVAILABLE -> SecondaryText("不可用或无正文的章节未加入选择。")
             EpubSelectionNotice.SELECTION_FAILED -> SecondaryText("无法完成这次选择，请重试或缩小范围。")

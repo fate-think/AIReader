@@ -1,6 +1,7 @@
 package me.aireader.app
 
 import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +16,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.aireader.app.epub.ChapterLength
 import me.aireader.app.epub.ChapterStatus
@@ -34,7 +38,12 @@ import me.aireader.app.epub.EpubUnitSelection
 import me.aireader.app.epub.EpubWarning
 import me.aireader.app.epub.EpubWarningCode
 
-internal data class EpubImportSource(val uri: String, val displayName: String?, val mimeType: String?) {
+internal data class EpubImportSource(
+    val uri: String,
+    val displayName: String?,
+    val mimeType: String?,
+    val sizeBytes: Long? = null
+) : DocumentCandidate {
     companion object {
         fun matches(displayName: String?, mimeType: String?): Boolean {
             val extension = displayName.orEmpty().substringAfterLast('.', "")
@@ -71,29 +80,106 @@ internal class SelectionBook(private val session: EpubBookSession) : EpubSelecti
     override fun close() = session.close()
 }
 
-/** A confirmed result owns the same live session until its receiver calls release(). */
+/** A first confirmation transfers ownership. Confirmations on a borrowed session transfer only the selection. */
 internal class ConfirmedEpubSelection internal constructor(
     val source: EpubImportSource,
-    val metadata: EpubMetadata,
-    val selection: EpubUnitSelection,
-    val statistics: EpubSelection,
-    private val book: EpubSelectionBook,
-    private val io: CoroutineDispatcher
+    val snapshot: EpubSelectionState,
+    val session: EpubImportSession,
+    ownsSession: Boolean
 ) {
+    val metadata get() = snapshot.metadata
+    val selection get() = snapshot.selected
+    val statistics get() = (snapshot.total as EpubTotal.Measured).value
     val version get() = selection.version
-    private val released = java.util.concurrent.atomic.AtomicBoolean()
+    private val released = AtomicBoolean()
+    private val owner = AtomicBoolean(ownsSession)
+    @Volatile private var accepted = false
 
-    suspend fun extract(): EpubExtraction {
-        if (released.get()) throw EpubException(EpubError.CLOSED)
-        return book.extractSelection(selection)
+    fun markAccepted() { accepted = true }
+
+    fun takeOwnership(): Boolean = accepted && owner.compareAndSet(true, false)
+
+    fun requireAccepted() {
+        if (!accepted || released.get()) throw EpubException(EpubError.CLOSED)
     }
 
+    suspend fun extract(): EpubExtraction = session.extract(this)
+
     suspend fun release() {
-        if (released.compareAndSet(false, true)) closeBook(book, io)
+        if (released.compareAndSet(false, true) && owner.compareAndSet(true, false)) session.release()
     }
 }
 
-internal enum class EpubLoadingStep { OPENING, VALIDATING, LOADING_CHAPTERS }
+/** Serializes whole application operations, including proofs composed of several parser calls. */
+internal class EpubImportSession(
+    private val book: EpubSelectionBook,
+    private val io: CoroutineDispatcher,
+    private val returnPermit: () -> Unit
+) {
+    private val access = Mutex()
+    private val closing = AtomicBoolean()
+    val directory get() = book.directorySnapshot
+    val metadata get() = book.metadata
+    val warnings get() = book.warnings
+
+    fun isCurrent(version: EpubDirectoryVersion): Boolean {
+        val snapshot = directory
+        return !closing.get() && snapshot.validated && snapshot.version == version
+    }
+
+    private fun requireCurrent(version: EpubDirectoryVersion) {
+        if (closing.get()) throw EpubException(EpubError.CLOSED)
+        if (!isCurrent(version)) throw EpubException(EpubError.STALE_SELECTION)
+    }
+
+    private suspend fun <T> useBook(work: suspend () -> T): T = access.withLock {
+        currentCoroutineContext().ensureActive()
+        if (closing.get()) throw EpubException(EpubError.CLOSED)
+        work()
+    }
+
+    suspend fun validateDirectory() = useBook { book.validateDirectory() }
+
+    suspend fun awaitCurrent(version: EpubDirectoryVersion) = useBook { requireCurrent(version) }
+
+    suspend fun count(selection: EpubUnitSelection) = useBook { book.countSelection(selection) }
+
+    suspend fun scanSupplements() = useBook { book.scanSupplements() }
+
+    suspend fun resolveOwns(view: EpubSelectionState, queries: List<EpubProofQuery>, dispatcher: CoroutineDispatcher) =
+        useBook { withContext(dispatcher) { book.resolveOwns(view, queries) } }
+
+    suspend fun browseStats(view: EpubSelectionState, keys: List<EpubRowKey>, discoverOwn: List<String>,
+                            dispatcher: CoroutineDispatcher) =
+        useBook { withContext(dispatcher) { book.browseStats(view, keys, discoverOwn) } }
+
+    suspend fun extract(confirmed: ConfirmedEpubSelection): EpubExtraction = withContext(io) {
+        useBook {
+            confirmed.requireAccepted()
+            if (confirmed.session !== this@EpubImportSession || !confirmed.statistics.permits(confirmed.selection)) {
+                throw EpubException(EpubError.STALE_SELECTION)
+            }
+            requireCurrent(confirmed.version)
+            book.extractSelection(confirmed.selection).also {
+                confirmed.requireAccepted()
+                requireCurrent(confirmed.version)
+            }
+        }
+    }
+
+    suspend fun release() {
+        if (!closing.compareAndSet(false, true)) return
+        withContext(NonCancellable) {
+            try {
+                access.withLock { closeBook(book, io) }
+            } finally {
+                returnPermit()
+            }
+        }
+    }
+}
+
+internal enum class EpubLoadingStep { WAITING_FOR_PERMIT, OPENING, VALIDATING, LOADING_CHAPTERS }
 
 internal sealed interface PendingEpubState {
     data object Idle : PendingEpubState
@@ -115,8 +201,8 @@ internal class PendingEpubImport(
     private val mutable = MutableStateFlow<PendingEpubState>(PendingEpubState.Idle)
     val state: StateFlow<PendingEpubState> = mutable
 
-    private class Slot(val source: EpubImportSource) {
-        var book: EpubSelectionBook? = null
+    private class Slot(val source: EpubImportSource, val ownsSession: Boolean) {
+        var session: EpubImportSession? = null
         var loading: Job? = null
         var lifetime: Job? = null
         var running: Running? = null
@@ -144,9 +230,52 @@ internal class PendingEpubImport(
 
     fun open(source: EpubImportSource) {
         cancel()
-        val slot = Slot(source)
+        val slot = Slot(source, ownsSession = true)
+        if (!activate(slot)) return
+        launchLoading(slot) {
+            if (!openPermits.tryAcquire()) {
+                mutable.value = PendingEpubState.Loading(source, EpubLoadingStep.WAITING_FOR_PERMIT)
+                currentCoroutineContext().ensureActive()
+                openPermits.acquire()
+            }
+            var permitTransferred = false
+            var unclaimed: EpubSelectionBook? = null
+            try {
+                currentCoroutineContext().ensureActive()
+                if (active !== slot) return@launchLoading
+                mutable.value = PendingEpubState.Loading(source, EpubLoadingStep.OPENING)
+                // Register the resource inside IO so prompt cancellation can't discard it.
+                withContext(io) { unclaimed = openBook(source) }
+                currentCoroutineContext().ensureActive()
+                if (active === slot) {
+                    val session = EpubImportSession(checkNotNull(unclaimed), io, openPermits::release)
+                    slot.session = session
+                    permitTransferred = true
+                    unclaimed = null
+                    validate(slot, session, session.directory)
+                }
+            } finally {
+                try {
+                    unclaimed?.let { closeBook(it, io) }
+                } finally {
+                    if (!permitTransferred) openPermits.release()
+                }
+            }
+        }
+    }
+
+    fun resume(source: EpubImportSource, session: EpubImportSession, snapshot: EpubSelectionState) {
+        cancel()
+        val slot = Slot(source, ownsSession = false).apply { this.session = session }
+        if (!activate(slot, PendingEpubState.Loading(source, EpubLoadingStep.LOADING_CHAPTERS))) return
+        launchLoading(slot) {
+            session.awaitCurrent(snapshot.version)
+            if (active === slot) publish(snapshot.copy(presentation = Any()))
+        }
+    }
+
+    private fun activate(slot: Slot, loading: PendingEpubState.Loading? = null): Boolean {
         active = slot
-        mutable.value = PendingEpubState.Loading(source, EpubLoadingStep.OPENING)
         slot.lifetime = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 awaitCancellation()
@@ -155,24 +284,8 @@ internal class PendingEpubImport(
                 if (active === slot) cancel()
             }
         }
-        if (active !== slot) return
-        launchLoading(slot) {
-            var unclaimed: EpubSelectionBook? = null
-            try {
-                // Register ownership inside IO. Returning through withContext may lose a successful
-                // return value on cancellation, so its result does not carry the resource.
-                withContext(io) { unclaimed = openBook(source) }
-                currentCoroutineContext().ensureActive()
-                if (active === slot) {
-                    val book = checkNotNull(unclaimed)
-                    slot.book = book
-                    unclaimed = null
-                    validate(slot, book, book.directorySnapshot)
-                }
-            } finally {
-                unclaimed?.let { closeBook(it, io) }
-            }
-        }
+        if (active === slot && loading != null) mutable.value = loading
+        return active === slot
     }
 
     private fun launchLoading(slot: Slot, action: suspend () -> Unit) {
@@ -192,17 +305,17 @@ internal class PendingEpubImport(
         job.start()
     }
 
-    private suspend fun validate(slot: Slot, book: EpubSelectionBook, initial: EpubDirectorySnapshot,
+    private suspend fun validate(slot: Slot, session: EpubImportSession, initial: EpubDirectorySnapshot,
                                  previous: EpubSelectionState? = null) {
         mutable.value = PendingEpubState.Loading(slot.source, EpubLoadingStep.VALIDATING, initial)
-        val snapshot = book.validateDirectory()
+        val snapshot = session.validateDirectory()
         currentCoroutineContext().ensureActive()
         if (active !== slot) return
         if (!snapshot.validated) throw EpubException(EpubError.INVALID_CONTENT)
         mutable.value = PendingEpubState.Loading(slot.source, EpubLoadingStep.LOADING_CHAPTERS, initial)
         val index = withContext(indexing) { EpubDirectoryIndex(snapshot) }
         if (active !== slot) return
-        val globalWarning = book.warnings.any { it.chapterId == null && it.code in globalProblemCodes }
+        val globalWarning = session.warnings.any { it.chapterId == null && it.code in globalProblemCodes }
         if (previous != null && previous.version != snapshot.version) {
             publish(previous.withDirectory(index, globalWarning))
         } else if (previous != null) {
@@ -210,7 +323,7 @@ internal class PendingEpubImport(
                 visible = emptyList(), retrying = false, globalWarning = globalWarning)
             updateSelection(slot, recovered, recovered.selected.unitIds)
         } else {
-            publish(EpubSelectionState(index, book.metadata,
+            publish(EpubSelectionState(index, session.metadata,
                 fallback = initial.version != snapshot.version ||
                     snapshot.warnings.any { it.code == EpubWarningCode.DIRECTORY_FALLBACK },
                 globalWarning = globalWarning))
@@ -222,18 +335,21 @@ internal class PendingEpubImport(
         mutable.value = PendingEpubState.Idle
     }
 
-    private fun takeBook(slot: Slot): EpubSelectionBook? {
+    private fun takeSession(slot: Slot): EpubImportSession? {
         active = null
         slot.lifetime?.cancel()
         slot.loading?.cancel()
         slot.running?.job?.cancel()
         discardCount(slot)
-        return slot.book.also { slot.book = null }
+        return slot.session.also { slot.session = null }
     }
 
     private fun detach(slot: Slot) {
-        takeBook(slot)?.let { book -> dispose { closeBook(book, io) } }
+        val session = takeSession(slot)
+        if (slot.ownsSession && session != null) release(session)
     }
+
+    fun release(session: EpubImportSession) = dispose { session.release() }
 
     private fun dispose(action: suspend () -> Unit) {
         // Also runs when the Activity's ViewModel scope has just been cancelled.
@@ -275,10 +391,10 @@ internal class PendingEpubImport(
         publish(view.copy(expanded = if (view.expanded.containsAll(all)) emptySet() else all))
     }
 
-    fun setVisible(version: EpubDirectoryVersion, keys: List<EpubRowKey>) {
+    fun setVisible(version: EpubDirectoryVersion, keys: List<EpubRowKey>, presentation: Any? = null) {
         val slot = active ?: return
         val view = ready ?: return
-        if (version != view.version) return
+        if (version != view.version || presentation != null && presentation !== view.presentation) return
         val next = keys.distinct().take(VISIBLE_LIMIT)
         if (view.visible == next) return
         publish(view.copy(visible = next))
@@ -290,6 +406,11 @@ internal class PendingEpubImport(
             slot.running?.job?.cancel()
         }
         pump(slot)
+    }
+
+    fun savePosition(presentation: Any, position: EpubScrollPosition) {
+        val view = ready ?: return
+        if (view.presentation === presentation) publish(view.copy(scroll = position))
     }
 
     fun toggleRow(key: EpubRowKey) {
@@ -415,7 +536,8 @@ internal class PendingEpubImport(
             else -> EpubTotal.Counting
         }
         discardCount(slot)
-        publish(view.copy(selected = request, total = nextTotal))
+        publish(view.copy(selected = request, total = nextTotal,
+            importIssue = view.importIssue.takeIf { request == view.selected }))
         if (nextTotal == EpubTotal.Counting) queueCount(slot, request, debounceMillis)
         val job = slot.running
         if (job != null && (job.work is Work.Choose && cancelProof ||
@@ -469,26 +591,27 @@ internal class PendingEpubImport(
         pump(slot)
     }
 
-    // The receiver synchronously accepts ownership by returning true.
-    // Rejecting, throwing, or omitting the receiver releases the session here.
+    // Accept the result before allowing it to transfer first-import ownership.
+    // A rejected result can release only the resource the slot owned.
     fun confirm(expected: EpubUnitSelection, receive: ((ConfirmedEpubSelection) -> Boolean)?): Boolean {
         val slot = active ?: return false
         val view = ready ?: return false
-        val book = slot.book ?: return false
-        if (refreshIfChanged(slot, book, view) || !view.canConfirm || view.selected != expected) return false
-        val statistics = (view.total as EpubTotal.Measured).value
-        val owned = takeBook(slot) ?: return false
+        val session = slot.session ?: return false
+        if (refreshIfChanged(slot, session, view) || !view.canConfirm || view.selected != expected) return false
+        takeSession(slot)
         mutable.value = PendingEpubState.Idle
-        val result = ConfirmedEpubSelection(slot.source, view.metadata, expected, statistics, owned, io)
+        val result = ConfirmedEpubSelection(slot.source, view.forReturn(), session, slot.ownsSession)
         val accepted = try { receive?.invoke(result) == true } catch (_: Exception) { false }
-        if (!accepted) dispose { result.release() }
+        if (accepted) result.markAccepted() else release(result)
         return accepted
     }
 
+    fun release(result: ConfirmedEpubSelection) = dispose { result.release() }
+
     private fun pump(slot: Slot) {
         val view = ready ?: return
-        val book = slot.book ?: return
-        if (active !== slot || slot.running != null || refreshIfChanged(slot, book, view)) return
+        val session = slot.session ?: return
+        if (active !== slot || slot.running != null || refreshIfChanged(slot, session, view)) return
         val work = when {
             view.choice != null -> Work.Choose(view.choice.proofQueries(view))
             slot.waitingCount != null -> return
@@ -500,11 +623,14 @@ internal class PendingEpubImport(
         lateinit var running: Running
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                execute(slot, running, view, book)
+                execute(slot, running, view, session)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (current(slot, running, book, view)) failWork(slot, work, error)
+                if (current(slot, running, session, view)) {
+                    if (error.epubError() == EpubError.CLOSED) failSession(slot, EpubError.CLOSED)
+                    else failWork(slot, work, error)
+                }
             }
         }
         running = Running(work, job)
@@ -542,22 +668,22 @@ internal class PendingEpubImport(
         return if (keys.isEmpty() && discover.isEmpty()) null else Work.Browse(keys, discover)
     }
 
-    private suspend fun execute(slot: Slot, running: Running, initial: EpubSelectionState, book: EpubSelectionBook) {
+    private suspend fun execute(slot: Slot, running: Running, initial: EpubSelectionState, session: EpubImportSession) {
         when (val work = running.work) {
             is Work.Choose -> {
-                val facts = withContext(indexing) { book.resolveOwns(initial, work.queries) }
-                if (current(slot, running, book, initial)) {
+                val facts = session.resolveOwns(initial, work.queries, indexing)
+                if (current(slot, running, session, initial)) {
                     val latest = checkNotNull(ready)
                     advanceChoice(slot, latest.copy(own = latest.own + facts), proofFinished = true)
                 }
             }
             is Work.Count -> {
-                val total = book.countSelection(work.selection)
-                if (current(slot, running, book, initial)) applyCount(slot, work, total)
+                val total = session.count(work.selection)
+                if (current(slot, running, session, initial)) applyCount(slot, work, total)
             }
             is Work.Scan -> {
-                val result = book.scanSupplements()
-                if (current(slot, running, book, initial)) {
+                val result = session.scanSupplements()
+                if (current(slot, running, session, initial)) {
                     if (result.version != initial.version) throw EpubException(EpubError.STALE_SELECTION)
                     val rows = result.entries.mapIndexedNotNull { i, entry ->
                         entry.takeIf { it.unit.hasCandidateBody(initial.version) }?.let {
@@ -568,8 +694,8 @@ internal class PendingEpubImport(
                 }
             }
             is Work.Browse -> {
-                val result = withContext(indexing) { book.browseStats(initial, work.keys, work.discoverOwn) }
-                if (current(slot, running, book, initial)) {
+                val result = session.browseStats(initial, work.keys, work.discoverOwn, indexing)
+                if (current(slot, running, session, initial)) {
                     slot.attemptedOwn.addAll(work.discoverOwn)
                     if (slot.preferred?.let(work.discoverOwn::contains) == true) slot.preferred = null
                     val view = checkNotNull(ready)
@@ -582,9 +708,9 @@ internal class PendingEpubImport(
         }
     }
 
-    private fun current(slot: Slot, running: Running, book: EpubSelectionBook, view: EpubSelectionState): Boolean {
+    private fun current(slot: Slot, running: Running, session: EpubImportSession, view: EpubSelectionState): Boolean {
         if (active !== slot || slot.running !== running || running.job.isCancelled ||
-            ready?.version != view.version || refreshIfChanged(slot, book, view)) return false
+            ready?.version != view.version || refreshIfChanged(slot, session, view)) return false
         return when (val work = running.work) {
             is Work.Choose -> ready?.choice != null
             is Work.Count -> slot.count === work && ready?.selected == work.selection
@@ -592,9 +718,18 @@ internal class PendingEpubImport(
         }
     }
 
-    private fun refreshIfChanged(slot: Slot, book: EpubSelectionBook, view: EpubSelectionState): Boolean {
-        val snapshot = book.directorySnapshot
-        if (snapshot.version == view.version && snapshot.validated) return false
+    private fun failSession(slot: Slot, error: EpubError) {
+        detach(slot)
+        mutable.value = PendingEpubState.Failed(error)
+    }
+
+    private fun refreshIfChanged(slot: Slot, session: EpubImportSession, view: EpubSelectionState): Boolean {
+        if (session.isCurrent(view.version)) return false
+        if (!slot.ownsSession) {
+            failSession(slot, EpubError.STALE_SELECTION)
+            return true
+        }
+        val snapshot = session.directory
         mutable.value = PendingEpubState.Loading(slot.source, EpubLoadingStep.VALIDATING, snapshot)
         discardCount(slot)
         slot.running?.job?.cancel()
@@ -602,7 +737,7 @@ internal class PendingEpubImport(
         slot.retry = EpubRetryTargets()
         slot.preferred = null
         slot.attemptedOwn.clear()
-        launchLoading(slot) { validate(slot, book, snapshot, previous = view) }
+        launchLoading(slot) { validate(slot, session, snapshot, previous = view) }
         return true
     }
 
@@ -671,6 +806,8 @@ internal class PendingEpubImport(
     }
 
     companion object {
+        // Shared across workspaces, including books still opening or closing.
+        private val openPermits = Semaphore(3)
         private const val VISIBLE_LIMIT = 24
         private const val EAGER_SUBTREE_LIMIT = 32
         private const val STATISTICS_LIMIT = 512

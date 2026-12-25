@@ -3,9 +3,10 @@ package me.aireader.app
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.util.Locale
+import me.aireader.app.epub.EpubDirectoryVersion
 
 enum class DocumentFormat(val label: String) {
-    TXT("TXT"), MARKDOWN("MD")
+    TXT("TXT"), MARKDOWN("MD"), EPUB("EPUB")
 }
 
 data class DocumentSource(
@@ -15,11 +16,14 @@ data class DocumentSource(
     val mimeType: String?,
     val sizeBytes: Long?,
     val encoding: TextEncoding = TextEncoding.UTF8,
-    val edited: Boolean = false
+    val edited: Boolean = false,
+    val epubVersion: EpubDirectoryVersion? = null,
+    val epubAvailable: Boolean = false
 )
 
 enum class DocumentImportIssue {
-    UNSUPPORTED, EMPTY, ENCODING, UTF32, TOO_LARGE, ACCESS, READ, REREAD, CHANGED
+    UNSUPPORTED, EMPTY, ENCODING, UTF32, TOO_LARGE, ACCESS, READ, REREAD, CHANGED,
+    EPUB_EMPTY, EPUB_INCOMPLETE, EPUB_MISMATCH, EPUB_EXTRACT, EPUB_TOO_LARGE, EPUB_STALE
 }
 
 enum class TextEncoding(val charsetName: String, val label: String = charsetName) {
@@ -39,18 +43,29 @@ internal object DocumentCapacity {
         result.parts.indexOfFirst { !fitsEditor(it.length.toLong()) }.takeIf { it >= 0 }
 }
 
-internal class DocumentFile(val source: DocumentSource, val bytes: ByteArray)
+internal sealed interface DocumentCandidate
+internal class DocumentFile(val source: DocumentSource, val bytes: ByteArray) : DocumentCandidate
 internal data class PreparedDocument(val source: DocumentSource, val text: String)
-internal data class DocumentImportTarget(val expected: ArticleDocument, val reread: Boolean = false)
+internal data class DocumentImportTarget(
+    val expected: ArticleDocument,
+    val markdownRevision: Any,
+    val reread: Boolean = false
+)
+
+internal data class DocumentImportNotice(val parts: Int, val epub: Boolean, val reselected: Boolean)
 
 internal class DocumentImportException(val issue: DocumentImportIssue) : Exception()
 
 sealed interface DocumentImportState {
     data object Idle : DocumentImportState
-    class Selecting(internal val expected: ArticleDocument) : DocumentImportState
+    class Selecting internal constructor(internal val target: DocumentImportTarget) : DocumentImportState
     data object DiscardPickerResult : DocumentImportState
     class Loading : DocumentImportState
-    class EpubPending internal constructor(internal val source: EpubImportSource) : DocumentImportState
+    class EpubPending internal constructor(internal val transaction: EpubImportTransaction) : DocumentImportState
+    class EpubExtracting internal constructor(
+        internal val transaction: EpubImportTransaction,
+        val cancelling: Boolean = false
+    ) : DocumentImportState
     class ChoosingEncoding internal constructor(
         internal val target: DocumentImportTarget,
         internal val file: DocumentFile,
@@ -60,11 +75,25 @@ sealed interface DocumentImportState {
     class LongDocument internal constructor(
         internal val target: DocumentImportTarget,
         internal val prepared: PreparedDocument,
-        val splitting: Boolean = false
-    ) : DocumentImportState
+        val splitting: Boolean = false,
+        internal val epub: EpubImportTransaction? = null,
+        internal val settings: SplitSettings? = null,
+        val validating: Boolean = false
+    ) : DocumentImportState {
+        internal fun splitStep(validating: Boolean = false) =
+            LongDocument(target, prepared, splitting = true, epub = epub, settings = settings, validating = validating)
+    }
 
-    class Confirming(internal val expected: ArticleDocument, internal val replacement: ArticleDocument,
-        val reread: Boolean = false) : DocumentImportState
+    class Confirming internal constructor(
+        internal val target: DocumentImportTarget,
+        internal val replacement: ArticleDocument,
+        internal val epub: EpubImportTransaction? = null,
+        internal val returnToSplit: LongDocument? = null,
+        internal val replacesMarkdown: Boolean = false
+    ) : DocumentImportState {
+        internal val expected get() = target.expected
+        val reread get() = target.reread
+    }
     data class Failed(val issue: DocumentImportIssue) : DocumentImportState
 
     val busy: Boolean get() = this !is Idle && this !is Failed

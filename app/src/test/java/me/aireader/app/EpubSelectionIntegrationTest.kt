@@ -2,6 +2,7 @@ package me.aireader.app
 
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -15,6 +16,108 @@ import org.junit.rules.TemporaryFolder
 
 class EpubSelectionIntegrationTest {
     @get:Rule val temp = TemporaryFolder()
+
+    @Test fun formalImportRestoresVerifiedOwnAndSupplementBodiesAndReplacesThroughTheSameSession() = scenario {
+        val path = "../Setup/chapter.xhtml"
+        val file = book(link(path, "Parent", link("$path#child", "Child")), linkedMapOf(
+            "pre.xhtml" to "<p>Preface</p>", "chapter.xhtml" to "<p>Intro</p><p id='child'>Child</p>"))
+        val cache = temp.newFolder()
+        val closes = AtomicInteger()
+        val source = EpubImportSource(file.toURI().toString(), file.name, "application/epub+zip")
+        val controller = PendingEpubImport(this, {
+            val actual = SelectionBook(EpubParser().openStream(cache, file.name) { file.inputStream() })
+            object : EpubSelectionBook by actual {
+                override fun close() {
+                    actual.close()
+                    closes.incrementAndGet()
+                }
+            }
+        }, debounceMillis = 0)
+        var owner: EpubImportSession? = null
+        try {
+            controller.open(source)
+            val initial = controller.awaitReady()
+            val parent = initial.index.snapshot.chapters.single()
+            controller.toggleExpanded(parent.id)
+            controller.toggleRow(chapter(parent.id))
+            controller.awaitConfirmed()
+            controller.scanSupplements()
+            val supplements = controller.awaitReady { it.supplements is EpubSupplements.Found }
+            val preface = (supplements.supplements as EpubSupplements.Found).entries.single().id
+            controller.toggleRow(EpubRowKey.Supplement(preface))
+            val all = controller.awaitConfirmed()
+            controller.setQuery("Parent")
+            controller.toggleOnlySelected()
+
+            val first = EpubImportTransaction(DocumentImportTarget(ArticleDocument.plain(), Any()), source)
+            var confirmed: ConfirmedEpubSelection? = null
+            assertTrue(controller.confirm(all.selected) {
+                confirmed = it
+                first.canAccept(it)
+            })
+            val accepted = checkNotNull(confirmed)
+            owner = accepted.session
+            assertTrue(first.accept(accepted))
+            val initialArticle = first.prepared(accepted, accepted.extract()).let {
+                ArticleDocument.plain(it.text, it.source)
+            }
+            assertEquals("Preface\n\nIntro\n\nChild", initialArticle.current)
+            assertEquals(0, closes.get())
+            assertEquals(1, cache.listFiles()!!.size)
+
+            val committed = first.committed()
+            controller.resume(committed.source, committed.session, committed.snapshot)
+            val restored = controller.awaitReady()
+            assertEquals(all.selected, restored.selected)
+            assertEquals(all.total, restored.total)
+            assertEquals("", restored.query)
+            assertFalse(restored.onlySelected)
+            assertEquals(setOf(parent.id), restored.expanded)
+            assertTrue(checkNotNull(restored.own[parent.id]?.id) in restored.selected.unitIds)
+            assertTrue(restored.supplementChosen(preface))
+            assertFalse(restored.canConfirm)
+            assertFalse(controller.confirm(restored.selected) { error("Identical selection") })
+
+            controller.toggleRow(EpubRowKey.Supplement(preface))
+            controller.awaitConfirmed()
+            controller.toggleRow(EpubRowKey.Supplement(preface))
+            val same = controller.awaitReady { it.matchesCommitted && it.total is EpubTotal.Measured }
+            assertFalse(same.canConfirm)
+            controller.toggleRow(EpubRowKey.Supplement(preface))
+            controller.awaitConfirmed()
+            controller.cancel()
+
+            controller.resume(committed.source, committed.session, committed.snapshot)
+            assertEquals(all.selected, controller.awaitReady().selected)
+            assertEquals(0, closes.get())
+            controller.toggleRow(EpubRowKey.Supplement(preface))
+            val changed = controller.awaitConfirmed()
+            val reselect = EpubImportTransaction(DocumentImportTarget(initialArticle, Any()), source, committed)
+            var second: ConfirmedEpubSelection? = null
+            assertTrue(controller.confirm(changed.selected) {
+                second = it
+                reselect.canAccept(it)
+            })
+            val chosen = checkNotNull(second)
+            assertTrue(reselect.accept(chosen))
+            assertSame(accepted.session, chosen.session)
+            val replacement = reselect.prepared(chosen, chosen.extract()).let {
+                ArticleDocument.plain(it.text, it.source)
+            }
+            assertEquals("Intro\n\nChild", replacement.current)
+            assertEquals(changed.selected, reselect.committed().snapshot.selected)
+            assertEquals(all.selected, committed.snapshot.selected)
+            assertEquals(0, closes.get())
+            committed.session.release()
+            committed.session.release()
+            assertEquals(1, closes.get())
+            assertTrue(cache.listFiles()!!.isEmpty())
+            assertTrue(file.isFile)
+        } finally {
+            controller.cancel()
+            owner?.release()
+        }
+    }
 
     @Test fun aliasesKeepSeparateIdsWhileTheRealParserDeduplicatesSelectionLength() = scenario {
         val toc = link("../Setup/chapter.xhtml#start", "Alias one") +
