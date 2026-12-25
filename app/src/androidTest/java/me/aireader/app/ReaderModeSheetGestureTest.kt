@@ -1,12 +1,16 @@
 package me.aireader.app
 
+import android.view.KeyEvent
 import androidx.activity.compose.setContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -17,26 +21,28 @@ class ReaderModeSheetGestureTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
     private val sheet get() = ui.onNodeWithTag("readerModeSheet")
     private val list get() = ui.onNodeWithTag("readerModeList")
+    private val handle get() = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
     private val visible = mutableStateOf(true)
+    private val readerState = mutableStateOf(ReaderState())
     private var selected: String? = null
     private var windowHeight = 0f
 
     private fun show(count: Int = 100) {
         val modes = List(count) { ReadingMode("info$it", "Info $it", "", true) } +
             AdvancedPromptRegistry.entries.map { ReadingMode(it.id, it.id, "", true) }
-        val state = ReaderState(modes = modes)
         ui.runOnUiThread {
-            windowHeight = ui.activity.window.decorView.height.toFloat()
+            readerState.value = ReaderState(modes = modes)
             ui.activity.setContent {
                 MaterialTheme {
-                    if (visible.value) ReaderModeSheet(state, onDismiss = { visible.value = false }) {
+                    if (visible.value) ReaderModeSheet(readerState.value, onDismiss = { visible.value = false }) {
                         selected = it.id
                         visible.value = false
                     }
                 }
             }
         }
-        ui.waitForIdle()
+        windowHeight = ui.runOnIdle { ui.activity.window.decorView.height.toFloat() }
+        assertTrue("Sheet should open at its high position", top() < windowHeight / 2)
     }
 
     private fun top() = sheet.fetchSemanticsNode().positionInWindow.y
@@ -46,8 +52,7 @@ class ReaderModeSheetGestureTest {
         return ui.runOnIdle { range.value() }
     }
 
-    // Dispatch through the dialog, including AndroidView interop. In partial expansion
-    // much of the child's measured viewport is below the physical screen.
+    // Dispatch through the dialog, including AndroidView interop.
     private fun begin(): Float {
         val bounds = list.fetchSemanticsNode().boundsInWindow
         val bottom = minOf(bounds.bottom, windowHeight)
@@ -85,24 +90,17 @@ class ReaderModeSheetGestureTest {
         return held
     }
 
-    private fun expandByHandle() {
-        val partial = top()
-        val handle = Offset(sheet.fetchSemanticsNode().size.width / 2f,
-            -24f * ui.activity.resources.displayMetrics.density)
-        ui.mainClock.autoAdvance = false
-        sheet.performTouchInput {
-            down(handle)
-            repeat(8) { moveBy(Offset(0f, -windowHeight / 24), delayMillis = 12) }
+    private fun dragHandle(distance: Float, whileHeld: () -> Unit) {
+        handle.performTouchInput {
+            down(center)
+            repeat(5) { moveBy(Offset(0f, distance / 5), delayMillis = 80) }
         }
         ui.mainClock.advanceTimeByFrame()
-        assertTrue(top() < partial)
+        whileHeld()
         sheet.performTouchInput { up() }
-        ui.mainClock.autoAdvance = true
-        ui.waitForIdle()
-        assertTrue(top() < partial)
     }
 
-    @Test fun partialSheetKeepsBothEdgesAndListScrollIndependent() {
+    @Test fun highSheetKeepsBothEdgesAndListScrollIndependent() {
         show()
         ui.mainClock.autoAdvance = false
         assertEquals(0f, drag(0.35f), 0f)
@@ -118,7 +116,6 @@ class ReaderModeSheetGestureTest {
 
     @Test fun expandedListRetainsMomentumAndAcceptsImmediateReversals() {
         show()
-        expandByHandle()
         list.performScrollToIndex(40)
         ui.waitForIdle()
         val expanded = top()
@@ -144,22 +141,39 @@ class ReaderModeSheetGestureTest {
 
     @Test fun leavingListReversingAndCancellingStillAllowsHandleDrag() {
         show()
-        val partial = top()
+        val expanded = top()
         ui.mainClock.autoAdvance = false
         val height = begin()
-        move(-height * 0.8f, partial)
+        move(-height * 0.8f, expanded)
         val forward = position()
         assertTrue(forward > 0f)
-        move(height * 0.6f, partial)
+        move(height * 0.6f, expanded)
         assertTrue(position() < forward)
         sheet.performTouchInput { cancel() }
         ui.mainClock.advanceTimeByFrame()
-        assertEquals(partial, top(), 0f)
-        expandByHandle()
+        assertEquals(expanded, top(), 0f)
+
+        val smallDrag = with(ui.density) { 32.dp.toPx() }
+        dragHandle(-smallDrag) { assertEquals(expanded, top(), 0f) }
+        ui.mainClock.autoAdvance = true
+        ui.waitForIdle()
+        assertEquals(expanded, top(), 0f)
+
+        ui.mainClock.autoAdvance = false
+        dragHandle(smallDrag) { assertTrue(top() > expanded) }
+        ui.mainClock.autoAdvance = true
+        ui.waitForIdle()
+        assertEquals(expanded, top(), 0f)
+
+        ui.mainClock.autoAdvance = false
+        dragHandle(with(ui.density) { 120.dp.toPx() }) { assertTrue(top() > expanded) }
+        ui.mainClock.autoAdvance = true
+        sheet.assertDoesNotExist()
     }
 
     @Test fun shortListStaysFixedAndTapClosesThenReopens() {
         show(count = 1)
+        val expanded = top()
         val range = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
         ui.runOnIdle { assertEquals(0f, range.maxValue(), 0f) }
         ui.mainClock.autoAdvance = false
@@ -173,23 +187,84 @@ class ReaderModeSheetGestureTest {
         assertEquals("info0", selected)
         ui.runOnIdle { visible.value = true }
         ui.onNodeWithText("Info 0").assertIsDisplayed()
+        assertEquals(expanded, top(), 0f)
     }
 
     @Test fun tabsAndAdvancedGroupsUpdateTheHostedList() {
         show()
         fun label(text: String) = ui.onNodeWithText(ui.activity.uiString(text))
-        label("常用总结").performClick()
+        assertStableDuringChange { label("常用总结").performClick() }
         ui.onNodeWithText("builtin.common_analysis.quick_overview").assertIsDisplayed()
-        label("高级分类").performClick()
+        assertStableDuringChange { label("高级分类").performClick() }
         val group = label(PromptGroup.ARGUMENT.title)
-        group.performClick()
+        assertStableDuringChange { group.performClick() }
         ui.onNodeWithText("advanced.argument.A1").assertExists()
-        group.performClick()
+        assertStableDuringChange { group.performClick() }
         ui.onNodeWithText("advanced.argument.A1").assertDoesNotExist()
-        label("信息提取").performClick()
+        assertStableDuringChange { label("信息提取").performClick() }
         ui.onNodeWithText("Info 0").assertIsDisplayed()
+        val expanded = top()
+        assertStableDuringChange {
+            for (tab in listOf("常用总结", "高级分类", "信息提取")) {
+                label(tab).performClick()
+                ui.mainClock.advanceTimeByFrame()
+                assertEquals(expanded, top(), 0f)
+            }
+        }
         ui.mainClock.autoAdvance = false
         assertTrue(drag(-0.4f) > 0f)
+    }
+
+    @Test fun customModeCountChangesKeepTheSameSheetAndViewport() {
+        show(count = 1)
+        val initial = readerState.value
+        val customModes = List(100) { ReadingMode("custom$it", "Custom $it", "", false) }
+        assertStableDuringChange {
+            ui.runOnIdle { readerState.value = initial.copy(modes = initial.modes + customModes) }
+        }
+        list.performScrollToKey("custom99")
+        ui.onNodeWithText("Custom 99").assertIsDisplayed()
+        assertStableDuringChange { ui.runOnIdle { readerState.value = initial } }
+        ui.onNodeWithText("Info 0").assertIsDisplayed()
+        ui.onNodeWithText("Custom 99").assertDoesNotExist()
+        val range = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        ui.runOnIdle { assertEquals(0f, range.maxValue(), 0f) }
+    }
+
+    @Test fun scrimAndSystemBackEachDismissTheHighSheet() {
+        show()
+        val expanded = top()
+        val dialog = ui.onNode(isDialog())
+        val gap = handle.fetchSemanticsNode().positionInWindow.y - dialog.fetchSemanticsNode().positionInWindow.y
+        assertTrue(gap > 0f)
+        dialog.performTouchInput { click(Offset(centerX, gap / 2)) }
+        sheet.assertDoesNotExist()
+
+        ui.runOnIdle { visible.value = true }
+        assertEquals(expanded, top(), 0f)
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        sheet.assertDoesNotExist()
+    }
+
+    private fun assertStableDuringChange(change: () -> Unit) {
+        val start = sheet.fetchSemanticsNode()
+        val expectedTop = start.positionInWindow.y
+        val expectedHeight = start.size.height
+        val expectedViewport = list.fetchSemanticsNode().size.height
+        ui.mainClock.autoAdvance = false
+        try {
+            change()
+            // Sample each layout frame before automatic settling can hide a jump.
+            repeat(20) {
+                ui.mainClock.advanceTimeByFrame()
+                val frame = sheet.fetchSemanticsNode()
+                assertEquals(expectedTop, frame.positionInWindow.y, 0f)
+                assertEquals(expectedHeight, frame.size.height)
+                assertEquals(expectedViewport, list.fetchSemanticsNode().size.height)
+            }
+        } finally {
+            ui.mainClock.autoAdvance = true
+        }
     }
 
     @Test fun recreationWithOpenListAllowsAnotherRegistration() {

@@ -122,7 +122,8 @@ internal fun ReaderModeSheet(state: ReaderState, onDismiss: () -> Unit,
     val advancedGroups = PromptGroup.entries.filter {
         it != PromptGroup.COMMON && it != PromptGroup.COMMON_ANALYSIS
     }
-    val maxHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * 0.82f
+    val contentHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * 0.82f
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     LaunchedEffect(tab) { listState.scrollToItem(0) }
     LaunchedEffect(current?.id, initialTab) {
         val target = when (initialTab) {
@@ -143,8 +144,9 @@ internal fun ReaderModeSheet(state: ReaderState, onDismiss: () -> Unit,
             if (tab == initialTab) listState.scrollToItem(target)
         }
     }
-    ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.testTag("readerModeSheet").fillMaxWidth().heightIn(max = maxHeight)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        // Keep the expanded anchor independent of how many items the hosted list measures.
+        Column(Modifier.testTag("readerModeSheet").fillMaxWidth().height(contentHeight)
             .navigationBarsPadding().padding(horizontal = 16.dp)) {
             UiText("选择阅读模式", style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(bottom = 12.dp))
@@ -167,7 +169,7 @@ internal fun ReaderModeSheet(state: ReaderState, onDismiss: () -> Unit,
                 }
             }
             Spacer(Modifier.height(8.dp))
-            ReaderModeList(Modifier.fillMaxWidth().weight(1f, fill = false), listState) {
+            ReaderModeList(Modifier.fillMaxWidth().weight(1f), listState) {
                 when (tab) {
                     ReaderModeTab.INFO -> {
                         items(state.modes.filter { it.builtIn &&
