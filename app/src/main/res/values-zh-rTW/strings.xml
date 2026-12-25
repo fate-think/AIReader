@@ -347,6 +347,7 @@
     <string name="ui_329">如無特殊需求，以下參數維持預設值即可。</string>
     <string name="ui_330">允許 HTTP BaseURL</string>
     <string name="ui_331">傳送 max_tokens 參數</string>
+    <string name="global_api_max_tokens">max_tokens</string>
     <string name="ui_332">儲存全域參數</string>
     <string name="ui_333">全域參數目前禁止 HTTP BaseURL，請先啟用允許 HTTP。</string>
     <string name="ui_334">全域 API 參數尚未載入。</string>

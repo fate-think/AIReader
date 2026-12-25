@@ -1,9 +1,13 @@
 package me.aireader.app
 
+import android.view.MotionEvent
+import android.view.ViewGroup
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -12,9 +16,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.AbstractComposeView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.flow.first
 
 @Composable
@@ -131,7 +144,7 @@ internal fun ReaderModeSheet(state: ReaderState, onDismiss: () -> Unit,
         }
     }
     ModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().heightIn(max = maxHeight)
+        Column(Modifier.testTag("readerModeSheet").fillMaxWidth().heightIn(max = maxHeight)
             .navigationBarsPadding().padding(horizontal = 16.dp)) {
             UiText("选择阅读模式", style = MaterialTheme.typography.titleLarge,
                 modifier = Modifier.padding(bottom = 12.dp))
@@ -154,9 +167,7 @@ internal fun ReaderModeSheet(state: ReaderState, onDismiss: () -> Unit,
                 }
             }
             Spacer(Modifier.height(8.dp))
-            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = listState,
-                contentPadding = PaddingValues(bottom = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            ReaderModeList(Modifier.fillMaxWidth().weight(1f, fill = false), listState) {
                 when (tab) {
                     ReaderModeTab.INFO -> {
                         items(state.modes.filter { it.builtIn &&
@@ -196,6 +207,55 @@ internal fun ReaderModeSheet(state: ReaderState, onDismiss: () -> Unit,
             }
         }
     }
+}
+
+private object ReaderModeScrollBoundary : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource) =
+        Offset(0f, available.y)
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity) =
+        Velocity(0f, available.y)
+}
+
+// Keep Material's pre-scroll, settle and direct drag outside the list's input root.
+// Only the list crosses this boundary, so the handle and header still drag the sheet.
+@Composable
+private fun ReaderModeList(modifier: Modifier, state: LazyListState, items: LazyListScope.() -> Unit) {
+    val latestItems = rememberUpdatedState(items)
+    AndroidView(
+        modifier = modifier,
+        factory = { context ->
+            object : AbstractComposeView(context) {
+                init {
+                    id = R.id.reader_mode_sheet_input_root
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+
+                @Composable
+                override fun Content() {
+                    LazyColumn(
+                        // Include gaps and bottom padding even when there is no scroll range.
+                        modifier = Modifier.fillMaxWidth().testTag("readerModeList")
+                            .pointerInput(Unit) {}.nestedScroll(ReaderModeScrollBoundary),
+                        state = state,
+                        contentPadding = PaddingValues(bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        content = latestItems.value
+                    )
+                }
+
+                override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                    val handled = super.dispatchTouchEvent(event)
+                    if (handled && event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        // Deliver moves in Initial before the sheet's draggable sees Main.
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    return handled
+                }
+            }
+        }
+    )
 }
 
 @Composable

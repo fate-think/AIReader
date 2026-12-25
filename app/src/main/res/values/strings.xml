@@ -347,6 +347,7 @@
     <string name="ui_329">如无特殊需求，以下参数默认即可。</string>
     <string name="ui_330">允许 HTTP BaseURL</string>
     <string name="ui_331">发送 max_tokens 参数</string>
+    <string name="global_api_max_tokens">max_tokens</string>
     <string name="ui_332">保存全局参数</string>
     <string name="ui_333">当前全局参数禁止 HTTP BaseURL，请先在全局参数中开启允许 HTTP。</string>
     <string name="ui_334">全局 API 参数尚未载入。</string>

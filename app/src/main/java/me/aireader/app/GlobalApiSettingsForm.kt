@@ -54,7 +54,7 @@ fun GlobalApiSettingsForm(state: ReaderState, model: ReaderViewModel, modifier: 
         if (allowHttp) UiText("HTTP 会以明文传输 API Key 和文章内容，请仅在信任该连接时使用。",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         GlobalSwitch("发送 max_tokens 参数", sendMaxTokens, { sendMaxTokens = it })
-        OutlinedTextField(maxTokens, { maxTokens = it }, label = { UiText("Max Output Tokens") },
+        OutlinedTextField(maxTokens, { maxTokens = it }, label = { UiText("max_tokens") },
             enabled = sendMaxTokens, isError = tokenCount == null,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             modifier = Modifier.fillMaxWidth())
