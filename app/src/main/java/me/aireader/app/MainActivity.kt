@@ -282,6 +282,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     var promptNotice by remember { mutableStateOf<PromptNotice?>(null) }
     var previewOpen by rememberSaveable { mutableStateOf(false) }
     var markdownFullscreen by rememberSaveable { mutableStateOf(false) }
+    // null means closed. The article itself stays in the ViewModel.
+    var immersiveMarkdown by rememberSaveable { mutableStateOf<Boolean?>(null) }
     val readerScroll = rememberScrollState()
     var htmlPreview by remember { mutableStateOf<String?>(null) }
     var historyPreviewMarkdown by remember { mutableStateOf<String?>(null) }
@@ -291,6 +293,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     fun showQuickReadNotice(message: String) {
         promptActionScope.launch { snackbarHostState.showSnackbar(uiContext.uiString(message)) }
     }
+    // Immersive reading is part of this workspace and does not leave the document import lifecycle.
     fun readerVisible() = page == BottomTab.READING.index && chatState.workspace == null &&
         !previewOpen && !markdownFullscreen && historyPreviewMarkdown == null
     val isReadingPage = readerVisible()
@@ -341,6 +344,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         historyId = null
         previewOpen = false
         htmlPreview = null
+        immersiveMarkdown = null
         historyPreviewMarkdown = null
         historyPreviewHtml = null
         showQuickReadNotice("已从剪贴板导入文章（${text.length} 字）")
@@ -532,23 +536,28 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         return
     }
     if (markdownFullscreen && state.result.isNotEmpty()) {
-        BackHandler { markdownFullscreen = false }
-        Surface(modifier = Modifier.fillMaxSize(),
-            color = CardDefaults.outlinedCardColors().containerColor) {
-            Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
-                Surface(shadowElevation = 2.dp) {
-                    Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { markdownFullscreen = false }) { UiText("‹ 返回") }
-                        UiText("全屏查看", style = MaterialTheme.typography.titleMedium,
-                            modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        ReadingFontSizeButtons(state.htmlFontSizePx, model::setHtmlFontSize)
-                    }
-                }
+        ReadingFullscreen(uiContext.uiString("全屏查看"), state.htmlFontSizePx, model::setHtmlFontSize,
+            onClose = { markdownFullscreen = false }) {
+            SelectionContainer(Modifier.weight(1f)) {
                 MarkdownResult(state.result, rememberLazyListState(), streaming = false,
-                    modifier = Modifier.weight(1f), fontSizePx = state.htmlFontSizePx)
+                    fontSizePx = state.htmlFontSizePx)
             }
         }
         return
+    }
+    // Keep the editor value and selection while its read-only view is open.
+    val articleField = if (page == BottomTab.READING.index) {
+        remember(state.document.editorKey) { mutableStateOf(TextFieldValue(state.article)) }
+    } else null
+    val immersiveMode = immersiveMarkdown
+    if (immersiveMode != null && articleField != null) {
+        if (state.document.currentHasContent) {
+            ImmersiveArticleReading(state.article, immersiveMode, { immersiveMarkdown = it },
+                state.htmlFontSizePx, model::setHtmlFontSize, onClose = { immersiveMarkdown = null })
+            return
+        }
+        // A restored route can outlive the in-memory article after process death.
+        LaunchedEffect(Unit) { immersiveMarkdown = null }
     }
     Scaffold(
         modifier = Modifier.imePadding(),
@@ -708,9 +717,9 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     }
                 },
                 modifier = modifier)
-            page == BottomTab.READING.index -> Column(pageViewport.testTag("readerViewport")
+            articleField != null -> Column(pageViewport.testTag("readerViewport")
                 .verticalScroll(readerScroll)) {
-                ReaderPage(state, model, previewTheme,
+                ReaderPage(state, model, previewTheme, articleField,
                     onHtmlPreview = { htmlPreview = it; previewOpen = true },
                     onArticleChat = { model.state.value.document.let { chatModel.openArticle(it.workItemId, it.current) } },
                     onArticleNotice = ::showCapsuleNotice,
@@ -721,7 +730,14 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                     onModeSelected = {
                         if (page == BottomTab.READING.index) showCapsuleNotice("安静点，要开始读书啦")
                     },
-                    onFullscreen = { markdownFullscreen = true }, readerScroll = readerScroll,
+                    onFullscreen = { markdownFullscreen = true },
+                    onImmersiveReading = {
+                        val latest = model.state.value
+                        if (latest.document.currentHasContent && !latest.documentImport.busy) {
+                            immersiveMarkdown = latest.document.documentSource?.format == DocumentFormat.MARKDOWN
+                        }
+                    },
+                    readerScroll = readerScroll,
                     modifier = Modifier.fillMaxWidth())
             }
             page == BottomTab.PROMPTS.index -> ModesPage(state, category = promptCategory,
@@ -778,6 +794,67 @@ private fun CapsuleNoticeContent(message: String) {
 }
 
 @Composable
+private fun ReadingFullscreen(title: String, fontSize: Int, onFontSizeChange: (Int) -> Unit,
+                              onClose: () -> Unit, modeSelector: (@Composable () -> Unit)? = null,
+                              content: @Composable ColumnScope.() -> Unit) {
+    BackHandler(onBack = onClose)
+    Surface(modifier = Modifier.fillMaxSize(), color = CardDefaults.outlinedCardColors().containerColor) {
+        Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
+            Surface(shadowElevation = 2.dp) {
+                Column(Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = onClose) { UiText("‹ 返回") }
+                        Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f),
+                            maxLines = if (modeSelector == null) 1 else Int.MAX_VALUE,
+                            overflow = if (modeSelector == null) TextOverflow.Ellipsis else TextOverflow.Clip)
+                        if (modeSelector == null) ReadingFontSizeButtons(fontSize, onFontSizeChange)
+                    }
+                    if (modeSelector != null) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.End) {
+                            ReadingFontSizeButtons(fontSize, onFontSizeChange)
+                        }
+                        modeSelector()
+                    }
+                }
+            }
+            content()
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ImmersiveArticleReading(article: String, markdown: Boolean, onMarkdownChange: (Boolean) -> Unit,
+                                    fontSize: Int, onFontSizeChange: (Int) -> Unit, onClose: () -> Unit) {
+    val plainScroll = rememberScrollState()
+    val markdownScroll = rememberLazyListState()
+    ReadingFullscreen(stringResource(R.string.article_immersive_reading), fontSize, onFontSizeChange,
+        onClose = onClose, modeSelector = {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                SegmentedButton(selected = !markdown, onClick = { onMarkdownChange(false) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)) {
+                    Text(stringResource(R.string.article_read_plain_text), textAlign = TextAlign.Center)
+                }
+                SegmentedButton(selected = markdown, onClick = { onMarkdownChange(true) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)) {
+                    Text(stringResource(R.string.article_read_markdown), textAlign = TextAlign.Center)
+                }
+            }
+        }) {
+        if (markdown) {
+            SelectionContainer(Modifier.weight(1f)) {
+                MarkdownResult(article, markdownScroll, streaming = false, fontSizePx = fontSize)
+            }
+        } else {
+            SelectionContainer(Modifier.weight(1f)) {
+                PlainTextReading(article, plainScroll, fontSize)
+            }
+        }
+    }
+}
+
+@Composable
 private fun ReadingFontSizeButtons(size: Int, onChange: (Int) -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(onClick = { onChange(size - 1) }, enabled = size > 14) { UiText("A−", maxLines = 1) }
@@ -808,12 +885,13 @@ private suspend fun ScrollState.revealEditorBottom(
 @Composable
 private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                        previewTheme: HtmlDocumentTheme,
+                       articleFieldState: MutableState<TextFieldValue>,
                        onHtmlPreview: (String) -> Unit,
                        onArticleChat: () -> Unit, onNewChat: () -> Unit,
                        onFollowup: () -> Unit, onContextHistory: () -> Unit,
                        onModeSelected: () -> Unit, onArticleNotice: (String) -> Unit,
                        onImportDocument: () -> Unit,
-                       onFullscreen: () -> Unit, readerScroll: ScrollState,
+                       onFullscreen: () -> Unit, onImmersiveReading: () -> Unit, readerScroll: ScrollState,
                        modifier: Modifier) {
     var configSheet by remember { mutableStateOf<ReaderConfigSheet?>(null) }
     var showPreprocessSettings by remember { mutableStateOf(false) }
@@ -850,7 +928,7 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
         val latest = model.state.value
         if (document !== latest.document || latest.readingActive) pendingClear = null
     }
-    var articleField by remember(editorKey) { mutableStateOf(TextFieldValue(state.article)) }
+    var articleField by articleFieldState
     var contentCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var fieldBottom by remember { mutableIntStateOf(0) }
     var buttonBottom by remember { mutableIntStateOf(0) }
@@ -1011,6 +1089,13 @@ private fun ReaderPage(state: ReaderState, model: ReaderViewModel,
                 }
             }) {
             UiText(if (state.status == ReadingStatus.WaitingForRetry) "取消重试" else if (active) "停止生成" else "开始阅读")
+        }
+        OutlinedButton(onClick = {
+            leaveArticleEditor()
+            onImmersiveReading()
+        }, enabled = draft.currentHasContent && !restore.busy && !splitOpen && pendingClear == null &&
+            !state.documentImport.busy, modifier = Modifier.fillMaxWidth().testTag("immersiveArticle")) {
+            Text(stringResource(R.string.article_immersive_reading), textAlign = TextAlign.Center)
         }
         ReaderActionRow {
             OutlinedButton(onClick = onArticleChat, enabled = draft.currentHasContent,

@@ -1,5 +1,6 @@
 package me.aireader.app
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -9,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -99,19 +101,31 @@ object MarkdownDocument {
 
 // The shared block renderer also serves chat, which keeps its Material typography.
 private val LocalReadingMetrics = compositionLocalOf<MarkdownReadingMetrics?> { null }
+private const val BASE_READING_FONT_SIZE_PX = 24f
 
 private class MarkdownReadingMetrics(private val fontScale: Float, bodyEm: Dp) {
     val paragraphGap = bodyEm * 0.8f
     val listItemGap = bodyEm * 0.5f
 
     fun style(base: TextStyle, lineHeight: Float = BodyLineHeight): TextStyle =
-        base.copy(fontSize = base.fontSize * fontScale, lineHeight = lineHeight.em)
+        base.scaledReadingStyle(fontScale, lineHeight)
 
     companion object {
         const val BodyLineHeight = 1.6f // paragraphs and list items
         const val HeadingLineHeight = 1.3f
         const val CodeAndTableLineHeight = 1.5f
     }
+}
+
+private fun TextStyle.scaledReadingStyle(fontScale: Float, lineHeight: Float): TextStyle =
+    copy(fontSize = fontSize * fontScale, lineHeight = lineHeight.em)
+
+@Composable
+internal fun PlainTextReading(content: String, scrollState: ScrollState, fontSizePx: Int) {
+    Text(content, modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+        .padding(horizontal = 16.dp, vertical = 12.dp),
+        style = MaterialTheme.typography.bodyMedium.scaledReadingStyle(
+            fontSizePx / BASE_READING_FONT_SIZE_PX, MarkdownReadingMetrics.BodyLineHeight))
 }
 
 @Composable
@@ -121,7 +135,7 @@ private fun markdownStyle(style: TextStyle, lineHeight: Float = MarkdownReadingM
 @Composable
 fun MarkdownResult(content: String, listState: LazyListState, streaming: Boolean,
                    fontSizePx: Int, modifier: Modifier = Modifier, header: (@Composable () -> Unit)? = null) {
-    val scale = fontSizePx / 24f
+    val scale = fontSizePx / BASE_READING_FONT_SIZE_PX
     val bodySize = MaterialTheme.typography.bodyMedium.fontSize * scale
     val bodyEm = with(LocalDensity.current) { bodySize.toDp() }
     val metrics = remember(scale, bodyEm) { MarkdownReadingMetrics(scale, bodyEm) }

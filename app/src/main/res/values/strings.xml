@@ -367,6 +367,9 @@
     <string name="chat_user_message_copied">消息已复制</string>
     <string name="history_clear_completed">清空完成</string>
     <string name="split_action">切分文章</string>
+    <string name="article_immersive_reading">原文沉浸阅读</string>
+    <string name="article_read_plain_text">TXT 原文</string>
+    <string name="article_read_markdown">Markdown 渲染</string>
     <string name="split_again">重新切分</string>
     <string name="split_restore">恢复全文</string>
     <string name="split_total">文章总字数：%1$d 字</string>

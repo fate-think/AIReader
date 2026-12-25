@@ -367,6 +367,9 @@
     <string name="chat_user_message_copied">Message copied</string>
     <string name="history_clear_completed">History cleared</string>
     <string name="split_action">Split article</string>
+    <string name="article_immersive_reading">Immersive Reading</string>
+    <string name="article_read_plain_text">Plain Text</string>
+    <string name="article_read_markdown">Markdown</string>
     <string name="split_again">Split again</string>
     <string name="split_restore">Restore full text</string>
     <string name="split_total">Full article · %1$d characters</string>
