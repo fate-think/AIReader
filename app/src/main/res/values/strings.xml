@@ -368,6 +368,8 @@
     <string name="history_clear_completed">清空完成</string>
     <string name="split_action">切分文章</string>
     <string name="article_immersive_reading">原文沉浸阅读</string>
+    <string name="article_deep_immersion">深度沉浸</string>
+    <string name="article_deep_immersion_exit_hint">使用系统返回键或返回手势退出深度沉浸</string>
     <string name="article_read_plain_text">TXT 原文</string>
     <string name="article_read_markdown">Markdown 渲染</string>
     <string name="split_again">重新切分</string>

@@ -368,6 +368,8 @@
     <string name="history_clear_completed">History cleared</string>
     <string name="split_action">Split article</string>
     <string name="article_immersive_reading">Immersive Reading</string>
+    <string name="article_deep_immersion">Deep Immersion</string>
+    <string name="article_deep_immersion_exit_hint">Use the system Back button or gesture to exit Deep Immersion.</string>
     <string name="article_read_plain_text">Plain Text</string>
     <string name="article_read_markdown">Markdown</string>
     <string name="split_again">Split again</string>

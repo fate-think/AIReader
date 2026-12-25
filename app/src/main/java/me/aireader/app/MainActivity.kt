@@ -8,6 +8,8 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.content.res.Configuration
+import android.view.RoundedCorner
+import android.view.Window
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -16,6 +18,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -65,6 +69,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.Dispatchers
@@ -181,6 +189,11 @@ private class CapsuleNotice(override val message: String) : SnackbarVisuals {
     override val duration = SnackbarDuration.Indefinite
 }
 
+private suspend fun SnackbarHostState.showCapsule(message: String) {
+    withFrameNanos { }
+    withTimeoutOrNull(2500L) { showSnackbar(CapsuleNotice(message)) }
+}
+
 @Composable
 private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
                 fontRepository: FontRepository, fontSnapshot: FontSnapshot, activity: MainActivity,
@@ -192,10 +205,7 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
         capsuleJob?.cancel()
         capsuleJob = promptActionScope.launch {
             snackbarHostState.currentSnackbarData?.dismiss()
-            withFrameNanos { }
-            withTimeoutOrNull(2500L) {
-                snackbarHostState.showSnackbar(CapsuleNotice(message))
-            }
+            snackbarHostState.showCapsule(message)
         }
     }
     val uiContext = LocalContext.current
@@ -553,7 +563,8 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
     if (immersiveMode != null && articleField != null) {
         if (state.document.currentHasContent) {
             ImmersiveArticleReading(state.article, immersiveMode, { immersiveMarkdown = it },
-                state.htmlFontSizePx, model::setHtmlFontSize, onClose = { immersiveMarkdown = null })
+                state.htmlFontSizePx, model::setHtmlFontSize, activity.window,
+                onClose = { immersiveMarkdown = null })
             return
         }
         // A restored route can outlive the in-memory article after process death.
@@ -782,25 +793,28 @@ private fun App(state: ReaderState, model: ReaderViewModel, useDark: Boolean,
 @Composable
 private fun CapsuleNoticeContent(message: String) {
     Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-        Surface(shape = androidx.compose.foundation.shape.CircleShape,
-            color = MaterialTheme.colorScheme.primaryContainer,
-            border = androidx.compose.foundation.BorderStroke(1.dp,
-                MaterialTheme.colorScheme.outlineVariant)) {
-            UiText(message, color = MaterialTheme.colorScheme.onPrimaryContainer,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp))
-        }
+        val shape = androidx.compose.foundation.shape.CircleShape
+        UiText(message, color = MaterialTheme.colorScheme.onPrimaryContainer,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.background(MaterialTheme.colorScheme.primaryContainer, shape)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                .padding(horizontal = 18.dp, vertical = 10.dp))
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReadingFullscreen(title: String, fontSize: Int, onFontSizeChange: (Int) -> Unit,
                               onClose: () -> Unit, modeSelector: (@Composable () -> Unit)? = null,
+                              onEnterDeepImmersion: (() -> Unit)? = null,
+                              deepImmersionInsets: WindowInsets? = null,
                               content: @Composable ColumnScope.() -> Unit) {
     BackHandler(onBack = onClose)
     Surface(modifier = Modifier.fillMaxSize(), color = CardDefaults.outlinedCardColors().containerColor) {
-        Column(Modifier.statusBarsPadding().navigationBarsPadding()) {
-            Surface(shadowElevation = 2.dp) {
+        val insets = if (deepImmersionInsets == null) Modifier.statusBarsPadding().navigationBarsPadding()
+        else Modifier.windowInsetsPadding(deepImmersionInsets)
+        Column(insets) {
+            if (deepImmersionInsets == null) Surface(shadowElevation = 2.dp) {
                 Column(Modifier.fillMaxWidth()) {
                     Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         TextButton(onClick = onClose) { UiText("‹ 返回") }
@@ -810,8 +824,14 @@ private fun ReadingFullscreen(title: String, fontSize: Int, onFontSizeChange: (I
                         if (modeSelector == null) ReadingFontSizeButtons(fontSize, onFontSizeChange)
                     }
                     if (modeSelector != null) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                            horizontalArrangement = Arrangement.End) {
+                        FlowRow(Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            itemVerticalAlignment = Alignment.CenterVertically) {
+                            if (onEnterDeepImmersion != null) {
+                                OutlinedButton(onClick = onEnterDeepImmersion, modifier = Modifier.padding(end = 8.dp)) {
+                                    Text(stringResource(R.string.article_deep_immersion), textAlign = TextAlign.Center)
+                                }
+                            }
                             ReadingFontSizeButtons(fontSize, onFontSizeChange)
                         }
                         modeSelector()
@@ -826,30 +846,100 @@ private fun ReadingFullscreen(title: String, fontSize: Int, onFontSizeChange: (I
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ImmersiveArticleReading(article: String, markdown: Boolean, onMarkdownChange: (Boolean) -> Unit,
-                                    fontSize: Int, onFontSizeChange: (Int) -> Unit, onClose: () -> Unit) {
+                                    fontSize: Int, onFontSizeChange: (Int) -> Unit, window: Window,
+                                    onClose: () -> Unit) {
     val plainScroll = rememberScrollState()
     val markdownScroll = rememberLazyListState()
-    ReadingFullscreen(stringResource(R.string.article_immersive_reading), fontSize, onFontSizeChange,
-        onClose = onClose, modeSelector = {
-            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                SegmentedButton(selected = !markdown, onClick = { onMarkdownChange(false) },
-                    shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)) {
-                    Text(stringResource(R.string.article_read_plain_text), textAlign = TextAlign.Center)
+    var deepImmersion by rememberSaveable { mutableStateOf(false) }
+    // Preserve the ordinary reading window's visibility across rotation and rapid re-entry.
+    var previouslyVisibleBars by rememberSaveable { mutableStateOf<Int?>(null) }
+    if (deepImmersion) previouslyVisibleBars?.let { DeepImmersionSystemBars(window, it) }
+
+    val noticeHost = remember { SnackbarHostState() }
+    val exitHint = stringResource(R.string.article_deep_immersion_exit_hint)
+    var pendingHint by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(pendingHint) { pendingHint?.let { noticeHost.showCapsule(it) } }
+
+    var roundedInsets by remember { mutableStateOf(WindowInsets(0, 0, 0, 0)) }
+    val safeInsets = WindowInsets.safeDrawing.union(WindowInsets.waterfall).union(roundedInsets)
+    Box(Modifier.fillMaxSize().onGloballyPositioned {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val insets = window.decorView.rootWindowInsets
+            if (insets != null) {
+                roundedInsets = WindowInsets(
+                    top = maxOf(insets.getRoundedCorner(RoundedCorner.POSITION_TOP_LEFT)?.radius ?: 0,
+                        insets.getRoundedCorner(RoundedCorner.POSITION_TOP_RIGHT)?.radius ?: 0),
+                    bottom = maxOf(insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_LEFT)?.radius ?: 0,
+                        insets.getRoundedCorner(RoundedCorner.POSITION_BOTTOM_RIGHT)?.radius ?: 0)
+                )
+            }
+        }
+    }) {
+        ReadingFullscreen(stringResource(R.string.article_immersive_reading), fontSize, onFontSizeChange,
+            onClose = {
+                if (!deepImmersion) onClose()
+                else {
+                    pendingHint = null
+                    deepImmersion = false
                 }
-                SegmentedButton(selected = markdown, onClick = { onMarkdownChange(true) },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)) {
-                    Text(stringResource(R.string.article_read_markdown), textAlign = TextAlign.Center)
+            }, onEnterDeepImmersion = {
+                if (previouslyVisibleBars == null) previouslyVisibleBars = visibleReadingBars(window)
+                deepImmersion = true
+                pendingHint = exitHint
+            }, deepImmersionInsets = safeInsets.takeIf { deepImmersion }, modeSelector = {
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    SegmentedButton(selected = !markdown, onClick = { onMarkdownChange(false) },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)) {
+                        Text(stringResource(R.string.article_read_plain_text), textAlign = TextAlign.Center)
+                    }
+                    SegmentedButton(selected = markdown, onClick = { onMarkdownChange(true) },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)) {
+                        Text(stringResource(R.string.article_read_markdown), textAlign = TextAlign.Center)
+                    }
+                }
+            }) {
+            if (markdown) {
+                SelectionContainer(Modifier.weight(1f)) {
+                    MarkdownResult(article, markdownScroll, streaming = false, fontSizePx = fontSize)
+                }
+            } else {
+                SelectionContainer(Modifier.weight(1f)) {
+                    PlainTextReading(article, plainScroll, fontSize)
                 }
             }
-        }) {
-        if (markdown) {
-            SelectionContainer(Modifier.weight(1f)) {
-                MarkdownResult(article, markdownScroll, streaming = false, fontSizePx = fontSize)
+        }
+        if (deepImmersion) {
+            SnackbarHost(noticeHost, Modifier.align(Alignment.BottomCenter)
+                .windowInsetsPadding(safeInsets).padding(horizontal = 16.dp)) {
+                CapsuleNoticeContent(it.visuals.message)
             }
-        } else {
-            SelectionContainer(Modifier.weight(1f)) {
-                PlainTextReading(article, plainScroll, fontSize)
-            }
+        }
+    }
+}
+
+private fun visibleReadingBars(window: Window): Int {
+    val insets = ViewCompat.getRootWindowInsets(window.decorView)
+    val status = WindowInsetsCompat.Type.statusBars()
+    val navigation = WindowInsetsCompat.Type.navigationBars()
+    var visible = 0
+    if (insets?.isVisible(status) != false) visible = visible or status
+    if (insets?.isVisible(navigation) != false) visible = visible or navigation
+    return visible
+}
+
+@Composable
+private fun DeepImmersionSystemBars(window: Window, previouslyVisibleBars: Int) {
+    DisposableEffect(window, previouslyVisibleBars) {
+        val bars = WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars()
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val behavior = controller.systemBarsBehavior
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(bars)
+        onDispose {
+            controller.systemBarsBehavior = behavior
+            val previouslyHiddenBars = bars and previouslyVisibleBars.inv()
+            if (previouslyHiddenBars != 0) controller.hide(previouslyHiddenBars)
+            if (previouslyVisibleBars != 0) controller.show(previouslyVisibleBars)
         }
     }
 }
