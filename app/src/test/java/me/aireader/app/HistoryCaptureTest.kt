@@ -67,7 +67,7 @@ class HistoryCaptureTest {
     }
 
     @Test fun storageFailureLeavesSuccessfulReportAndArticleIntact() {
-        val before = ReaderState(article = "尚未发送的草稿。", result = "# 已生成报告",
+        val before = ReaderState(document = ArticleDocument.plain("尚未发送的草稿。"), result = "# 已生成报告",
             status = ReadingStatus.Completed)
         val after = before.withHistorySaveFailure()
         assertEquals(before.article, after.article)
