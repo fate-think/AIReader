@@ -23,6 +23,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -122,10 +123,32 @@ private fun TextStyle.scaledReadingStyle(fontScale: Float, lineHeight: Float): T
 
 @Composable
 internal fun PlainTextReading(content: String, scrollState: ScrollState, fontSizePx: Int) {
-    Text(content, modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
+    val text = remember(content) { spacedPlainText(content) }
+    Text(text, modifier = Modifier.fillMaxSize().verticalScroll(scrollState)
         .padding(horizontal = 16.dp, vertical = 12.dp),
         style = MaterialTheme.typography.bodyMedium.scaledReadingStyle(
             fontSizePx / BASE_READING_FONT_SIZE_PX, MarkdownReadingMetrics.BodyLineHeight))
+}
+
+private fun spacedPlainText(content: String): AnnotatedString = buildAnnotatedString {
+    append(content)
+    val paragraph = ParagraphStyle()
+    var paragraphStart = 0
+    var lineStart = 0
+    var previousLineHasText = false
+    while (lineStart < content.length) {
+        val newline = content.indexOf('\n', lineStart)
+        val lineEnd = if (newline == -1) content.length else newline
+        val lineHasText = (lineStart until lineEnd).any { !content[it].isWhitespace() }
+        if (previousLineHasText && lineHasText) {
+            // A layout paragraph ending in LF includes a trailing empty line. Use it as
+            // the gap only when the original text has no blank line at this boundary.
+            addStyle(paragraph, paragraphStart, lineStart)
+            paragraphStart = lineStart
+        }
+        previousLineHasText = lineHasText
+        lineStart = lineEnd + 1
+    }
 }
 
 @Composable
