@@ -347,6 +347,7 @@
     <string name="ui_329">The default parameters below work for most cases.</string>
     <string name="ui_330">Allow HTTP BaseURL</string>
     <string name="ui_331">Send max_tokens parameter</string>
+    <string name="global_api_max_tokens">max_tokens</string>
     <string name="ui_332">Save global parameters</string>
     <string name="ui_333">HTTP BaseURL is disabled in global parameters. Enable HTTP there first.</string>
     <string name="ui_334">Global API parameters have not loaded yet.</string>
@@ -366,6 +367,11 @@
     <string name="chat_user_message_copied">Message copied</string>
     <string name="history_clear_completed">History cleared</string>
     <string name="split_action">Split article</string>
+    <string name="article_immersive_reading">Immersive Reading</string>
+    <string name="article_deep_immersion">Deep Immersion</string>
+    <string name="article_deep_immersion_exit_hint">Use the system Back button or gesture to exit Deep Immersion.</string>
+    <string name="article_read_plain_text">Plain Text</string>
+    <string name="article_read_markdown">Markdown</string>
     <string name="split_again">Split again</string>
     <string name="split_restore">Restore full text</string>
     <string name="split_total">Full article · %1$d characters</string>

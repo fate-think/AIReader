@@ -330,6 +330,7 @@ internal fun uiStringId(source: String): Int? = when (source) {
     "如无特殊需求，以下参数默认即可。" -> R.string.ui_329
     "允许 HTTP BaseURL" -> R.string.ui_330
     "发送 max_tokens 参数" -> R.string.ui_331
+    "max_tokens" -> R.string.global_api_max_tokens
     "保存全局参数" -> R.string.ui_332
     "当前全局参数禁止 HTTP BaseURL，请先在全局参数中开启允许 HTTP。" -> R.string.ui_333
     "全局 API 参数尚未载入。" -> R.string.ui_334

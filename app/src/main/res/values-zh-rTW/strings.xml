@@ -347,6 +347,7 @@
     <string name="ui_329">如無特殊需求，以下參數維持預設值即可。</string>
     <string name="ui_330">允許 HTTP BaseURL</string>
     <string name="ui_331">傳送 max_tokens 參數</string>
+    <string name="global_api_max_tokens">max_tokens</string>
     <string name="ui_332">儲存全域參數</string>
     <string name="ui_333">全域參數目前禁止 HTTP BaseURL，請先啟用允許 HTTP。</string>
     <string name="ui_334">全域 API 參數尚未載入。</string>
@@ -365,6 +366,11 @@
     <string name="ui_347">已恢復預設</string>
     <string name="history_clear_completed">清空完成</string>
     <string name="split_action">切分文章</string>
+    <string name="article_immersive_reading">原文沉浸閱讀</string>
+    <string name="article_deep_immersion">深度沉浸</string>
+    <string name="article_deep_immersion_exit_hint">使用系統返回鍵或返回手勢退出深度沉浸</string>
+    <string name="article_read_plain_text">TXT 原文</string>
+    <string name="article_read_markdown">Markdown 渲染</string>
     <string name="split_again">重新切分</string>
     <string name="split_restore">恢復全文</string>
     <string name="split_total">文章總字數：%1$d 字</string>

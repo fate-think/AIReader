@@ -73,7 +73,7 @@ class ApiProfilesRepositoryTest {
         assertEquals(1, first.profiles.size)
         assertEquals(first.profiles.single().id, first.selectedId)
         assertEquals(legacyConfig, first.selected.config)
-        assertEquals(8192, first.selected.config.maxOutputTokens)
+        assertEquals(16_384, first.selected.config.maxOutputTokens)
         assertFalse(first.selected.config.allowHttp)
         assertEquals("legacy-key", repo.loadKey(first.selectedId).value)
         val saved = store.data.first()

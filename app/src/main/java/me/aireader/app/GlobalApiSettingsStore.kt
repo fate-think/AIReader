@@ -12,7 +12,7 @@ import org.json.JSONObject
 data class GlobalApiSettings(
     val allowHttp: Boolean = false,
     val sendMaxTokens: Boolean = true,
-    val maxOutputTokens: Int = 8192,
+    val maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
     val streaming: Boolean = true,
     val reasoning: ReasoningSettings = ReasoningSettings(true, ReasoningEffort.LOW),
     val network: NetworkStabilitySettings = NetworkStabilitySettings()
