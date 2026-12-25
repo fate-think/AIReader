@@ -2,258 +2,115 @@
 
 # AIReader
 
-**A native Android AI reading assistant designed to help you read long texts faster, extract key information, and understand more.**
+**A native Android AI reading assistant designed for fast and efficient reading.**
 
-Extract important points section by section, analyze entire texts, or create your own reading workflows with customizable prompts.
-
-**Less reading overhead. More insight.**
+Long texts, clear insights.
 
 **English** · [简体中文](README_zh.md)
+
+[![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/fate-think/AIReader/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-2EA043?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/fate-think/AIReader?style=flat-square&color=2F6FEB)](https://github.com/fate-think/AIReader/releases)
+[![Downloads](https://img.shields.io/github/downloads/fate-think/AIReader/total?style=flat-square&color=0E8A8A)](https://github.com/fate-think/AIReader/releases)
 
 </div>
 
 ## Overview
 
-AIReader is an AI-assisted reading app for **books, long-form articles, and other lengthy texts**.
+AIReader is an AI-powered reading assistant for books, long articles, and other long-form content. It supports importing local documents and EPUB eBooks, using large language models to extract key information paragraph by paragraph, analyze entire texts, organize knowledge, and deepen your understanding.
 
-If you regularly read book chapters, long articles, study materials, or other text-heavy content, AIReader helps you process that material with large language models (LLMs) and focus on what matters most.
-
-It offers two primary approaches to reading:
-
-- **Section-by-section key point extraction:** Identify important information throughout a long text while preserving its structure, making it easier to follow individual passages and avoid missing useful details.
-- **Full-text analysis and summarization:** Analyze the text as a whole to understand its main ideas, arguments, and conclusions.
-
-You can also create custom prompts to build your own workflows for reading, studying, summarizing, or organizing information.
-
-AIReader is not tied to a specific AI provider. You can connect your own OpenAI-compatible API or prepare the complete prompt and text for use in another AI client, even without an API key.
-
-Generated or manually pasted Markdown results can be edited, previewed, saved, and converted to HTML. You can also open the HTML in a browser and use supported browser text-to-speech features to **listen to your reading reports**.
+AIReader is not tied to any specific AI model provider. You can configure your own API for AI-assisted reading and conversations directly within the app, or use prepared prompts and articles with other AI clients.
 
 ## Features
 
-### 1. Key point extraction and full-text analysis
+- **Document Import** — Quickly import text from the clipboard or local TXT, Markdown (MD), and EPUB files. Supports automatic text encoding detection and manual encoding selection, including UTF-8, UTF-16, GB18030, and GBK.
+- **eBook Import** — Supports EPUB 2 and EPUB 3 with hierarchical tables of contents, expandable chapters, keyword search, bulk selection, selected-only filtering, text statistics, and supplemental content selection. Reselect chapters after importing without reopening the original file.
+- **Article Splitting** — Split long articles without losing content, by section count or target text length. Supports split previews, individual section editing, re-splitting, and restoring the full text. Long documents and eBooks can be split into manageable sections during import.
+- **AI Reading** — Over 70 built-in reading modes covering paragraph-by-paragraph information extraction, full-text analysis, knowledge organization, in-depth interpretation, and more. Supports custom prompts.
+- **AI Chat** — Start new conversations, chat about the current article, and ask follow-up questions to explore its content in greater depth.
+- **Article Preprocessing** — Supports heading numbering, paragraph numbering, and customizable paragraph grouping. Preview both the preprocessed article and the complete content to be sent to the model.
+- **Model Configuration** — Supports OpenAI-compatible Chat Completions APIs, multiple API configurations, custom service endpoints, reasoning effort settings, streaming responses, request timeouts, and automatic retries.
+- **Reading Without an API** — Prepare prompts and articles without configuring an API, then copy the final content into other AI clients.
+- **Markdown Workspace** — Supports Markdown editing, rendered previews, full-screen reading, adjustable font sizes, HTML conversion, and file export.
+- **Browser Reading & Listening** — Open HTML reading reports in external browsers and listen to them using read-aloud features in browsers such as Microsoft Edge.
+- **Reading History** — Save reading reports locally, with the option to retain original articles and model request content for future reference.
+- **Personalization** — Supports custom TTF fonts, adjustable font sizes, multiple languages, and light and dark themes.
 
-AIReader includes **five built-in reading prompts** for different long-text processing needs, including:
+## Installation
 
-- **Key point extraction:** Identify important information throughout the text, following its structure.
-- **Full-text analysis:** Examine the entire text to understand its main ideas, arguments, and overall meaning.
-- **Additional reading workflows:** Select different built-in prompts depending on the kind of analysis you need.
+AIReader supports Android 8.0 (API 26) and later.
 
-Built-in prompts use Markdown and can be viewed, edited, saved, or restored to their defaults.
+Download and install the latest release APK from [GitHub Releases](https://github.com/fate-think/AIReader/releases).
 
-You can also create **unlimited custom prompts** based on the built-in examples, enabling workflows such as knowledge organization, concept explanation, detailed summarization, and personalized study.
+Debug and Release builds use separate application IDs, allowing both versions to coexist on the same device with isolated app data.
 
-> AI-generated results depend on the selected model, prompt, and input text. Verify important claims and details against the original material.
+## Getting Started
 
-### 2. Automatic article preprocessing
+### Reading with an API
 
-Before sending text to a model, AIReader automatically preprocesses the article to make its structure easier to reference.
+1. Add an AI model API configuration in Settings.
+2. Import a local document or EPUB eBook, or paste an article directly.
+3. Split long articles as needed and select a suitable reading prompt.
+4. Tap **Start Reading** to generate AI reading results.
+5. View, edit, and save the reading report, or continue the conversation based on the article.
 
-Preprocessing supports:
+### Using Other AI Clients
 
-- Numbered paragraph markers.
-- Numbered heading markers.
-- Configurable grouping of natural paragraphs.
-- Combining the processed text with the selected prompt into the final message sent to the model.
+1. Import an article and select a reading prompt.
+2. Tap **Preview Final Request**.
+3. Copy the complete content into another AI client.
+4. Paste the generated Markdown results back into AIReader for reading, editing, or exporting.
 
-**By default, every three natural paragraphs are grouped together.**
+### Listening in a Browser
 
-You can change the grouping value in **Article Preprocessing Settings**, using any value from **1 to 100**.
+In the Markdown workspace, select **More Actions → Open in Browser**. Open the reading report in Microsoft Edge or another browser with a read-aloud feature to listen to AI-generated reading content.
 
-| Value | Behavior |
-| --- | --- |
-| `1` | One natural paragraph per group |
-| `2` | Two natural paragraphs per group |
-| `3` | Three natural paragraphs per group (default) |
-| `5` | Five natural paragraphs per group |
+> Text-to-speech is provided by the external browser, not by a built-in TTS engine in AIReader.
 
-Smaller grouping values can provide more granular references to the text, while larger values reduce the number of groups.
+## Privacy
 
-### 3. Custom LLM API connections
-
-AIReader supports user-configured **OpenAI-compatible Chat Completions APIs**.
-
-Features include:
-
-- Multiple independent API profiles.
-- Custom model endpoints and model names.
-- Encrypted API-key storage.
-- Configurable reasoning effort where supported by the model.
-- Adjustable network timeouts and automatic retries.
-- Streaming model responses via Server-Sent Events (SSE).
-- The ability to stop generation.
-
-API keys are protected using Android Keystore-based encryption.
-
-AIReader does not include free model usage credits. Availability, rate limits, and charges depend on your selected AI provider.
-
-### 4. Use AIReader without an API key
-
-**An API connection is optional if you only need AIReader to prepare prompts and text for another AI client.**
-
-To use this workflow:
-
-1. Choose a built-in or custom prompt.
-2. Paste a book chapter, article, or other text.
-3. Adjust preprocessing settings if needed.
-4. Tap **Preview Final Sent Content**.
-5. Copy the complete content into another AI client.
-6. Generate the response using that client.
-
-This lets you benefit from AIReader's prompt management and text preprocessing without configuring an API connection.
-
-To make the result easier to copy back into AIReader, you can add an output rule like this to your prompt:
-
-```markdown
-## Output Format
-
-Return the complete response in Markdown format,
-enclosed in a single Markdown code block.
-```
-
-Copy the Markdown content from the resulting code block and paste it into AIReader's Markdown workspace. You can then preview, edit, or convert it to HTML.
-
-> When using another AI client, you submit the text directly to that service. Check its privacy policy, input limits, and usage terms.
-
-### 5. Markdown reading workspace
-
-AIReader includes a Markdown workspace for viewing and working with reading results.
-
-When you tap **Start Reading**, the app sends a request to the configured model API and displays the streamed response in the workspace.
-
-The workspace supports:
-
-- Markdown editing and preview.
-- Copying reading reports.
-- Pasting Markdown generated by external AI clients.
-- Converting Markdown into HTML.
-- Previewing HTML inside the app.
-- Exporting HTML files.
-- Opening HTML in an external browser.
-
-This means the workspace is useful both for reports generated directly through the API and for results obtained from other AI tools.
-
-### 6. Read or listen in your browser
-
-One particularly useful workflow is turning AI-generated reading reports into content you can listen to.
-
-After generating or pasting a Markdown report, select **More Actions → Open in Browser**. AIReader converts the content to HTML and opens it in a browser.
-
-**Microsoft Edge** is a recommended option because it offers a **Read aloud** feature on supported versions.
-
-A typical workflow is:
-
-1. Generate or paste a Markdown reading report in AIReader.
-2. Select **More Actions → Open in Browser**.
-3. View the converted HTML in Microsoft Edge.
-4. Use the browser's **Read aloud** feature to listen to the text.
-
-This is useful for listening to summaries or key points from books and long articles while giving your eyes a break.
-
-**Note:** Text-to-speech is provided by the external browser, not by AIReader itself. Availability, voices, and controls depend on the browser and version you use.
-
-### 7. Reading history
-
-AIReader stores reading history locally so that you can revisit previous reports.
-
-Depending on the data saved with each entry, you can:
-
-- Review saved Markdown reports.
-- View or open HTML reading content.
-- Access the original article if it was saved.
-- Inspect the final content sent to the model if a request snapshot was recorded.
-- Manage and clear all reading history.
-
-Saving the original article is optional.
-
-### 8. Interface and appearance
-
-- Native Android application.
-- Built with Jetpack Compose and Material 3.
-- Four main navigation tabs: **Reading · Prompts · History · Settings**.
-- Light, dark, and system theme support.
-
-## How to use
-
-### Option 1: Read with a configured API
-
-1. Add an LLM API configuration under Settings.
-2. Select a built-in or custom prompt for key point extraction, full-text analysis, or another reading task.
-3. Paste a book chapter, long article, or other text into the Reading screen.
-4. Adjust article preprocessing settings as needed.
-5. Tap **Start Reading**.
-6. Review the generated response in the Markdown workspace.
-7. Edit, copy, save, export, or open the report in a browser for reading or text-to-speech.
-
-### Option 2: Use another AI client without configuring an API
-
-1. Select a prompt and paste your text.
-2. Tap **Preview Final Sent Content**.
-3. Copy the prepared content into another AI client.
-4. Generate a Markdown response.
-5. Paste the Markdown result into AIReader's workspace.
-6. Preview it in the app or convert it to HTML for browser reading and text-to-speech.
-
-## Install
-
-Install a signed Release APK built from the repository's GitHub Actions workflow or obtained from the project's distribution channel, if one is available.
-
-Android may require permission to install APKs from your chosen source. For in-place updates, the application ID and signing identity must match the existing installation, and the new `versionCode` must satisfy Android's upgrade requirements.
-
-**Debug and Release can be installed side by side** when the Debug build uses a separate `.debug` application ID suffix. Their private app data is separate.
+- Reading history, app settings, and model configurations are stored locally.
+- API keys are encrypted using Android Keystore-backed mechanisms.
+- Local document and EPUB parsing, chapter selection, and article splitting are performed on the device.
+- When using AI reading or chat features, relevant article content and prompts are sent to your configured AI model service.
+- AIReader does not include free AI model credits. Service costs and privacy policies depend on your chosen provider.
 
 ## Build
 
-The project uses **Kotlin, Jetpack Compose, Material 3, Gradle, Room, DataStore, and OkHttp**.
+AIReader is built with Kotlin, Jetpack Compose, Material 3, Room, DataStore, and OkHttp.
 
-Build with the repository's Gradle wrapper in a correctly configured Android SDK/JDK environment:
+With the Android SDK and JDK properly configured, use the project's Gradle Wrapper:
 
 ```bash
 ./gradlew assembleDebug
 ./gradlew assembleRelease
 ```
 
-Release builds require signing credentials supplied through environment variables. The GitHub Actions workflows are intended for manually triggered builds:
+The project provides manually triggered GitHub Actions workflows for building Debug APKs and signed Release APKs.
 
-- **Debug** — development and testing APK.
-- **Release** — R8 code optimization and resource shrinking, signed APK verification, and separate R8 mapping artifact.
-
-### Release signing
-
-The Release workflow uses a protected GitHub Actions **`release` Environment**. Configure these Environment Secrets:
-
-| Secret | Purpose |
-| --- | --- |
-| `RELEASE_KEYSTORE_BASE64` | Base64-encoded release keystore |
-| `RELEASE_STORE_PASSWORD` | Keystore password |
-| `RELEASE_KEY_ALIAS` | Signing key alias |
-| `RELEASE_KEY_PASSWORD` | Signing key password |
-
-Configure `EXPECTED_RELEASE_CERT_SHA256` as an Environment Variable to verify the **signing certificate fingerprint**, not the SHA-256 hash of the keystore file.
-
-Keep the keystore and passwords outside Git. Base64 is encoding, **not encryption**. Protect the release Environment, the main branch, and release tags. Never commit secrets or share private signing material in issues or logs.
-
-## Project notes
-
-- **Purpose:** AI-assisted reading of books, long articles, and other text-heavy content, with key point extraction, full-text analysis, and customizable reading workflows.
-- **Navigation:** Reading · Prompts · History · Settings.
-- **Privacy:** Reading history and model credentials are stored locally. When you submit an API reading request, the article and associated prompt content are sent to your configured model endpoint. If you use an external AI client, that provider's data-handling policies apply.
-- **Data management:** Original article storage is optional; local reading history can be managed or cleared.
-- **Development:** Use the `dev` branch for testing, then merge verified changes into `main` for Release builds.
-- **Contributor instructions:** See [AGENTS.md](AGENTS.md) for repository-specific engineering conventions.
+Release builds require the appropriate signing credentials. For project development guidelines and engineering conventions, see [AGENTS.md](AGENTS.md).
 
 ## Feedback
 
-Bug reports and feature suggestions are welcome through the repository's issue tracker, if enabled. Do not include API keys, private article contents, or signing credentials in reports.
+Bug reports and suggestions are welcome through [GitHub Issues](https://github.com/fate-think/AIReader/issues).
+
+Please do not include API keys, private articles, eBook content, or other sensitive information in public feedback.
+
+## Star History
+
+<div align="center">
+  <a href="https://star-history.com/#fate-think/AIReader&Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=fate-think/AIReader&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=fate-think/AIReader&type=Date" />
+      <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=fate-think/AIReader&type=Date" />
+    </picture>
+  </a>
+</div>
 
 ## License
 
-AIReader is licensed under the [Apache License, Version 2.0](LICENSE).
-
-You may use, modify, and distribute this project, including for commercial purposes, subject to the terms and conditions of the license. When redistributing it, retain required copyright and license notices and identify modified files as required by the license.
-
-See [LICENSE](LICENSE) for the full license text.
-
+[Apache License 2.0](LICENSE)
 
 ## Acknowledgments
 
