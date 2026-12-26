@@ -36,7 +36,7 @@ class ApiSettingsRepositoryTest {
             val repo = ApiSettingsRepository(store, cipher)
             val defaults = repo.load()
             assertEquals(1.0, defaults.config.temperature, 0.0)
-            assertEquals(8192, defaults.config.maxOutputTokens)
+            assertEquals(16_384, defaults.config.maxOutputTokens)
             assertTrue(defaults.config.streaming)
             assertTrue(defaults.config.sendTemperature)
             assertFalse(defaults.config.allowHttp)

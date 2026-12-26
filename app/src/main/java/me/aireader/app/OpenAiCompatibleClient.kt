@@ -25,11 +25,13 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
+internal const val DEFAULT_MAX_OUTPUT_TOKENS = 16_384
+
 data class ApiConfig(
     val baseUrl: String = "",
     val modelId: String = "",
     val temperature: Double = 1.0,
-    val maxOutputTokens: Int = 8192,
+    val maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
     val streaming: Boolean = true,
     val sendTemperature: Boolean = true,
     val sendMaxTokens: Boolean = true,

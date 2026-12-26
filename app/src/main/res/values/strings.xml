@@ -347,6 +347,7 @@
     <string name="ui_329">如无特殊需求，以下参数默认即可。</string>
     <string name="ui_330">允许 HTTP BaseURL</string>
     <string name="ui_331">发送 max_tokens 参数</string>
+    <string name="global_api_max_tokens">max_tokens</string>
     <string name="ui_332">保存全局参数</string>
     <string name="ui_333">当前全局参数禁止 HTTP BaseURL，请先在全局参数中开启允许 HTTP。</string>
     <string name="ui_334">全局 API 参数尚未载入。</string>
@@ -366,6 +367,11 @@
     <string name="chat_user_message_copied">消息已复制</string>
     <string name="history_clear_completed">清空完成</string>
     <string name="split_action">切分文章</string>
+    <string name="article_immersive_reading">原文沉浸阅读</string>
+    <string name="article_deep_immersion">深度沉浸</string>
+    <string name="article_deep_immersion_exit_hint">使用系统返回键或返回手势退出深度沉浸</string>
+    <string name="article_read_plain_text">TXT 原文</string>
+    <string name="article_read_markdown">Markdown 渲染</string>
     <string name="split_again">重新切分</string>
     <string name="split_restore">恢复全文</string>
     <string name="split_total">文章总字数：%1$d 字</string>

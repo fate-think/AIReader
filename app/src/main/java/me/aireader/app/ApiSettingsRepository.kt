@@ -69,7 +69,7 @@ class ApiSettingsRepository(
             baseUrl = saved.optString("baseUrl"),
             modelId = saved.optString("modelId"),
             temperature = saved.optString("temperature", "1.0").toDoubleOrNull()?.takeIf { it.isFinite() } ?: 1.0,
-            maxOutputTokens = saved.optString("maxOutputTokens", "8192").toIntOrNull() ?: 8192,
+            maxOutputTokens = saved.optString("maxOutputTokens").toIntOrNull() ?: DEFAULT_MAX_OUTPUT_TOKENS,
             streaming = saved.optBoolean("streaming", true),
             sendTemperature = saved.optBoolean("sendTemperature", true),
             allowHttp = saved.optBoolean("allowHttp", false),
